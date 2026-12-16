@@ -3,6 +3,7 @@ param(
     [string]$Configuration = "Release",
     [string]$Version = "0.1.0",
     [string]$SigningScript,
+    [switch]$UsePackagedRuntime,
     [switch]$SkipCodeSigning = $false,
     [switch]$SkipVirusTotal = $false,
     [switch]$FailOnSigningError = $false,
@@ -271,7 +272,17 @@ if (Test-Path $iconPath) {
 }
 
 $windeployqt = Resolve-WindeployQtPath
-if ($windeployqt) {
+if ($UsePackagedRuntime) {
+    # The build job already deployed Qt and the VC runtime into the approved ZIP.
+    $exeDir = Split-Path -Parent $exePath
+    $runtimeFiles = @(Get-ChildItem -LiteralPath $exeDir -File -Filter '*.dll' -Recurse)
+    if (!$runtimeFiles.Count) { throw "Packaged runtime is missing." }
+    foreach ($file in $runtimeFiles) {
+        $dest = Join-Path $stageDir $file.FullName.Substring($exeDir.Length + 1)
+        New-Item -ItemType Directory -Path (Split-Path -Parent $dest) -Force | Out-Null
+        Copy-Item -LiteralPath $file.FullName -Destination $dest
+    }
+} elseif ($windeployqt) {
     Write-Step "Run windeployqt"
     & $windeployqt --release --no-translations --compiler-runtime --dir $stageDir $exePath
     if ($LASTEXITCODE -ne 0) {
@@ -289,8 +300,10 @@ if ($windeployqt) {
         }
     }
 }
-Copy-VcRuntimeLibraries -StageDir $stageDir
-Copy-QtSupportLibraries -StageDir $stageDir -QtBinDir $qtBinDir
+if (!$UsePackagedRuntime) {
+    Copy-VcRuntimeLibraries -StageDir $stageDir
+    Copy-QtSupportLibraries -StageDir $stageDir -QtBinDir $qtBinDir
+}
 
 $platformsDir = Join-Path $stageDir "platforms"
 $stylesDir = Join-Path $stageDir "styles"

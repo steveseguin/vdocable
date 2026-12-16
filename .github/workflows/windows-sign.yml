@@ -94,7 +94,14 @@ jobs:
         run: |
           $project = Get-Content audio-router/native-qt/CMakeLists.txt -Raw
           if ($project -notmatch 'project\(vdocable VERSION (\d+\.\d+\.\d+)') { throw 'Missing version' }
-          ./audio-router/native-qt/qa/build-release.ps1 -BuildDir build-hosted -Version $Matches[1] -SigningScript $env:WINDOWS_SIGNER -SkipVirusTotal
+          ./audio-router/native-qt/qa/build-release.ps1 -BuildDir build-hosted -Version $Matches[1] -UsePackagedRuntime -SigningScript $env:WINDOWS_SIGNER -SkipVirusTotal
+          Set-Location "$env:GITHUB_WORKSPACE/audio-router/native-qt"
+          Expand-Archive dist/vdocable-win64.zip checked
+          $source = (Get-Item build-hosted/bin).FullName
+          foreach ($file in Get-ChildItem $source -File -Filter *.dll -Recurse) {
+            $relative = [IO.Path]::GetRelativePath($source, $file.FullName)
+            if ((Get-FileHash "checked/$relative").Hash -ne (Get-FileHash $file.FullName).Hash) { throw "Runtime changed during signing: $relative" }
+          }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: signed-windows
@@ -164,6 +171,15 @@ jobs:
           $setup = Start-Process ./signed/vdocable-setup.exe -ArgumentList '/S' -WindowStyle Hidden -Wait -PassThru
           $dir = "$env:ProgramFiles/VDO Cable"
           if ($setup.ExitCode -or (Get-FileHash "$dir/vdocable.exe").Hash -ne (Get-FileHash extracted/vdocable.exe).Hash) { throw 'Installed payload differs from ZIP' }
+          7z x signed/vdocable-portable.exe -oportable -y
+          if ($LASTEXITCODE) { throw 'Could not unpack portable executable' }
+          $root = (Get-Item extracted).FullName
+          foreach ($file in Get-ChildItem $root -File -Recurse) {
+            $relative = [IO.Path]::GetRelativePath($root, $file.FullName)
+            foreach ($target in $dir,'portable') {
+              if ((Get-FileHash "$target/$relative").Hash -ne (Get-FileHash $file.FullName).Hash) { throw "Payload mismatch: $target/$relative" }
+            }
+          }
           foreach ($name in 'vdocable.exe','uninstall.exe') {
             $sig = Get-AuthenticodeSignature "$dir/$name"
             if ($sig.Status -ne 'Valid' -or !$sig.TimeStamperCertificate -or $sig.SignerCertificate.GetNameInfo('SimpleName', $false) -cne 'Steve Seguin') { throw "Invalid signature $name" }
@@ -171,4 +187,4 @@ jobs:
           $app = Start-Process "$dir/vdocable.exe" -ArgumentList '--auto-exit-ms 5000' -PassThru
           if (!$app.WaitForInputIdle(15000) -or !$app.WaitForExit(30000) -or $app.ExitCode) { throw 'Application failed' }
           $remove = Start-Process "$dir/uninstall.exe" -ArgumentList '/S' -WindowStyle Hidden -Wait -PassThru
-          if ($remove.ExitCode -or (Test-Path "$dir/vdocable.exe")) { throw 'Uninstall failed' }
+          if ($remove.ExitCode -or (Test-Path "$dir/vdocable.exe") -or (Get-ChildItem $dir -Filter *.dll -Recurse -ErrorAction SilentlyContinue)) { throw 'Uninstall failed' }
