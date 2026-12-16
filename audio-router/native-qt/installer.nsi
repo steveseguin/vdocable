@@ -1,4 +1,7 @@
 !include "MUI2.nsh"
+!ifdef SIGNER
+!uninstfinalize 'pwsh.exe -NoProfile -NonInteractive -File "${SIGNER}" -NsisUninstaller -Path "%1"' = 0
+!endif
 
 Name "VDO Cable"
 !ifndef VERSION

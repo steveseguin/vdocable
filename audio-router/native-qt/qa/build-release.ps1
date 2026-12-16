@@ -2,6 +2,7 @@ param(
     [string]$BuildDir = "build-release",
     [string]$Configuration = "Release",
     [string]$Version = "0.1.0",
+    [string]$SigningScript,
     [switch]$SkipCodeSigning = $false,
     [switch]$SkipVirusTotal = $false,
     [switch]$FailOnSigningError = $false,
@@ -348,7 +349,9 @@ $notes = @(
 )
 Set-Content -Path (Join-Path $stageDir "RELEASE-NOTES.txt") -Value $notes -Encoding UTF8
 
-if (-not $SkipCodeSigning) {
+if ($SigningScript) {
+    & $SigningScript (Join-Path $stageDir 'vdocable.exe')
+} elseif (-not $SkipCodeSigning) {
     Write-Step "Code Signing (Staged Binary)"
     $signStageArgs = @{
         FilePaths = @(Join-Path $stageDir "vdocable.exe")
@@ -402,7 +405,9 @@ if ($makensis) {
     if (Test-Path $installerVersionedPath) {
         Remove-Item -Force $installerVersionedPath
     }
-    & $makensis /V2 "/DVERSION=$Version" "/DPRODUCT_VERSION_NUMERIC=$numericVersion" "/DBUILD_BIN_DIR=$stageDir" "/DOUTFILE=$installerVersionedPath" installer.nsi
+    $signOptions = @()
+    if ($SigningScript) { $signOptions += "/DSIGNER=$SigningScript" }
+    & $makensis /V2 @signOptions "/DVERSION=$Version" "/DPRODUCT_VERSION_NUMERIC=$numericVersion" "/DBUILD_BIN_DIR=$stageDir" "/DOUTFILE=$installerVersionedPath" installer.nsi
     if ($LASTEXITCODE -ne 0) {
         throw "NSIS installer build failed."
     }
@@ -411,7 +416,12 @@ if ($makensis) {
     Write-Host "makensis not found; skipped installer build."
 }
 
-if (-not $SkipCodeSigning) {
+if ($SigningScript) {
+    & $SigningScript $installerVersionedPath
+    & $SigningScript $portableVersionedPath
+    Copy-Item $installerVersionedPath $installerStablePath -Force
+    Copy-Item $portableVersionedPath $portableStablePath -Force
+} elseif (-not $SkipCodeSigning) {
     Write-Step "Code Signing (Release EXEs)"
     $signDistArgs = @{
         DistDir = $distRoot

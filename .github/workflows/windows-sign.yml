@@ -1,0 +1,174 @@
+name: Build and sign Windows
+
+on:
+  workflow_dispatch:
+    inputs:
+      verify_run:
+        description: 'Optional previous signing run ID. Leave empty to build and sign.'
+        type: string
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ inputs.verify_run && github.run_id || 'windows-signing' }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: inputs.verify_run == '' && github.repository == 'steveseguin/vdocable' && github.ref == 'refs/heads/main' && github.actor == 'steveseguin'
+    runs-on: windows-2022
+    timeout-minutes: 60
+    outputs:
+      digest: ${{ steps.review.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: steveseguin/game-capture
+          ref: 5373b3d78115fa1e01614fb7d0e02b6ff2434d4b
+          path: game-capture
+          persist-credentials: false
+      - uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06
+        with:
+          version: '6.8.3'
+          arch: win64_msvc2022_64
+          archives: qtbase
+      - name: Compile and exercise the packaged Qt app
+        shell: pwsh
+        run: |
+          ./audio-router/native-qt/qa/run-fast-gate.ps1 -BuildDir build-release -Configuration Release
+          Set-Location $env:GITHUB_WORKSPACE
+          ./audio-router/native-qt/qa/run-stability-gate.ps1 -BuildDir build-release -Configuration Release -Iterations 3
+          Set-Location $env:GITHUB_WORKSPACE
+          Copy-Item audio-router/native-qt/dist/vdocable-win64.zip "$env:RUNNER_TEMP/input.zip"
+      - name: Record exact signing input
+        id: review
+        shell: pwsh
+        run: |
+          $hash = (Get-FileHash "$env:RUNNER_TEMP/input.zip").Hash
+          "digest=$hash" >> $env:GITHUB_OUTPUT
+          "Review commit $env:GITHUB_SHA and input.zip SHA-256 $hash before approving signing." >> $env:GITHUB_STEP_SUMMARY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: signing-input
+          path: ${{ runner.temp }}/input.zip
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 2
+
+  sign:
+    needs: build
+    runs-on: windows-2022
+    timeout-minutes: 40
+    environment: windows-signing
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: signing-input
+          path: ${{ runner.temp }}
+      - name: Verify approved input
+        shell: pwsh
+        env:
+          EXPECTED: ${{ needs.build.outputs.digest }}
+        run: |
+          if ((Get-FileHash "$env:RUNNER_TEMP/input.zip").Hash -cne $env:EXPECTED) { throw 'Signing input changed' }
+          Expand-Archive "$env:RUNNER_TEMP/input.zip" audio-router/native-qt/build-hosted/bin
+      - uses: steveseguin/desktop-studio-mixer/.github/actions/windows-signing@36e8c862566de2345bfc3932cd85f486183bb085
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      - name: Package signed application, portable and installer
+        shell: pwsh
+        run: |
+          $project = Get-Content audio-router/native-qt/CMakeLists.txt -Raw
+          if ($project -notmatch 'project\(vdocable VERSION (\d+\.\d+\.\d+)') { throw 'Missing version' }
+          ./audio-router/native-qt/qa/build-release.ps1 -BuildDir build-hosted -Version $Matches[1] -SigningScript $env:WINDOWS_SIGNER -SkipVirusTotal
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: signed-windows
+          path: |
+            audio-router/native-qt/dist/*.exe
+            audio-router/native-qt/dist/*.zip
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
+
+  verify:
+    needs: sign
+    if: >-
+      always() && !cancelled() && github.repository == 'steveseguin/vdocable' &&
+      github.ref == 'refs/heads/main' && github.actor == 'steveseguin' &&
+      (needs.sign.result == 'success' || (inputs.verify_run != '' && needs.sign.result == 'skipped'))
+    permissions:
+      actions: read
+      contents: read
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Require a signing run from this repository and branch
+        if: inputs.verify_run != ''
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.verify_run }}
+        run: |
+          if ($env:RUN_ID -notmatch '^[1-9][0-9]{0,18}$') { throw 'Invalid run ID' }
+          $run = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:RUN_ID" | ConvertFrom-Json
+          if ($LASTEXITCODE -or $run.path -ne '.github/workflows/windows-sign.yml' -or $run.event -ne 'workflow_dispatch' -or
+              $run.head_branch -ne 'main' -or $run.actor.login -ne 'steveseguin' -or $run.head_repository.full_name -ne $env:GITHUB_REPOSITORY) {
+            throw 'Only owner-initiated Windows signing runs on main can be verified'
+          }
+          "Rechecking signed downloads from commit $($run.head_sha) in run $env:RUN_ID" >> $env:GITHUB_STEP_SUMMARY
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: signed-windows
+          path: signed
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.verify_run || github.run_id }}
+      - name: Check final downloads
+        shell: pwsh
+        run: |
+          $exes = @(Get-ChildItem signed -Recurse -Filter *.exe -File)
+          if (!$exes.Count) { throw 'No signed executables' }
+          foreach ($file in $exes) {
+            $sig = Get-AuthenticodeSignature -LiteralPath $file.FullName
+            if ($sig.Status -ne 'Valid' -or !$sig.TimeStamperCertificate -or $sig.SignerCertificate.GetNameInfo('SimpleName', $false) -cne 'Steve Seguin') {
+              throw "Missing trusted signature on $file"
+            }
+            "$($file.Name) SHA-256 $((Get-FileHash $file.FullName).Hash)" >> $env:GITHUB_STEP_SUMMARY
+          }
+      - name: Install, verify payload, launch and uninstall VDO Cable
+        shell: pwsh
+        run: |
+          foreach ($name in 'portable.exe','setup.exe','win64.zip') {
+            $alias = (Get-FileHash "signed/vdocable-$name").Hash
+            $versioned = (Get-FileHash "signed/vdocable-*-$name").Hash
+            if ($alias -ne $versioned) { throw "Mismatched download alias $name" }
+          }
+          Expand-Archive signed/vdocable-win64.zip extracted
+          $setup = Start-Process ./signed/vdocable-setup.exe -ArgumentList '/S' -WindowStyle Hidden -Wait -PassThru
+          $dir = "$env:ProgramFiles/VDO Cable"
+          if ($setup.ExitCode -or (Get-FileHash "$dir/vdocable.exe").Hash -ne (Get-FileHash extracted/vdocable.exe).Hash) { throw 'Installed payload differs from ZIP' }
+          foreach ($name in 'vdocable.exe','uninstall.exe') {
+            $sig = Get-AuthenticodeSignature "$dir/$name"
+            if ($sig.Status -ne 'Valid' -or !$sig.TimeStamperCertificate -or $sig.SignerCertificate.GetNameInfo('SimpleName', $false) -cne 'Steve Seguin') { throw "Invalid signature $name" }
+          }
+          $app = Start-Process "$dir/vdocable.exe" -ArgumentList '--auto-exit-ms 5000' -PassThru
+          if (!$app.WaitForInputIdle(15000) -or !$app.WaitForExit(30000) -or $app.ExitCode) { throw 'Application failed' }
+          $remove = Start-Process "$dir/uninstall.exe" -ArgumentList '/S' -WindowStyle Hidden -Wait -PassThru
+          if ($remove.ExitCode -or (Test-Path "$dir/vdocable.exe")) { throw 'Uninstall failed' }
