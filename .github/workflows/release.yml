@@ -106,6 +106,8 @@ jobs:
         if: steps.signing.outputs.ready == 'true'
         uses: softprops/action-gh-release@v2
         with:
+          # Preserve any reviewed Windows assets attached to this release.
+          overwrite_files: false
           tag_name: v${{ steps.version.outputs.value }}
           target_commitish: main
           name: VDO Cable v${{ steps.version.outputs.value }}
