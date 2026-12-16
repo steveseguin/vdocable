@@ -71,7 +71,7 @@ class AudioRoutePublisher {
     std::string makePeerKey(const std::string &uuid, const std::string &session) const;
     void removePeerSession(const std::string &uuid, const std::string &session);
     void clearPeerSessions();
-    void disconnectSignaling(bool sendUnpublish);
+    void disconnectSignaling();
     bool connectAndPublish();
     void handleStreamIdCollision(const std::string &message);
     void startSignalingRecovery();

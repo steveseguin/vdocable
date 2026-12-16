@@ -139,7 +139,7 @@ void AudioRoutePublisher::stop() {
     duplicateStreamId_.store(false, std::memory_order_relaxed);
     stopSignalingRecoveryThread();
 
-    disconnectSignaling(true);
+    disconnectSignaling();
 
     clearPeerSessions();
     teardownCapture();
@@ -528,11 +528,8 @@ void AudioRoutePublisher::setShareLink(const std::string &value) {
     shareLink_ = value;
 }
 
-void AudioRoutePublisher::disconnectSignaling(bool sendUnpublish) {
+void AudioRoutePublisher::disconnectSignaling() {
     std::lock_guard<std::mutex> lock(signalingMutex_);
-    if (sendUnpublish) {
-        signaling_.unpublish();
-    }
     signaling_.disconnect();
 }
 
@@ -587,7 +584,7 @@ void AudioRoutePublisher::handleStreamIdCollision(const std::string &message) {
     reconnecting_.store(false, std::memory_order_relaxed);
     live_.store(false, std::memory_order_relaxed);
     stopSignalingRecoveryThread();
-    disconnectSignaling(false);
+    disconnectSignaling();
     clearPeerSessions();
     teardownCapture();
     setShareLink("");
@@ -613,7 +610,7 @@ void AudioRoutePublisher::startSignalingRecovery() {
 
             ++attempt;
             spdlog::warn("[AudioRoute] Signaling recovery attempt {} for route {}", attempt, streamId_);
-            disconnectSignaling(false);
+            disconnectSignaling();
 
             if (connectAndPublish()) {
                 setStatus("Live");
