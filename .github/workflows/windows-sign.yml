@@ -159,8 +159,9 @@ jobs:
             }
             "$($file.Name) SHA-256 $((Get-FileHash $file.FullName).Hash)" >> $env:GITHUB_STEP_SUMMARY
           }
-      - name: Install, verify payload, launch and uninstall VDO Cable
+      - name: Check stable download names and unpack both archives
         shell: pwsh
+        timeout-minutes: 2
         run: |
           foreach ($name in 'portable.exe','setup.exe','win64.zip') {
             $alias = (Get-FileHash "signed/vdocable-$name").Hash
@@ -168,23 +169,47 @@ jobs:
             if ($alias -ne $versioned) { throw "Mismatched download alias $name" }
           }
           Expand-Archive signed/vdocable-win64.zip extracted
-          $setup = Start-Process ./signed/vdocable-setup.exe -ArgumentList '/S' -WindowStyle Hidden -Wait -PassThru
-          $dir = "$env:ProgramFiles/VDO Cable"
-          if ($setup.ExitCode -or (Get-FileHash "$dir/vdocable.exe").Hash -ne (Get-FileHash extracted/vdocable.exe).Hash) { throw 'Installed payload differs from ZIP' }
-          7z x signed/vdocable-portable.exe -oportable -y
+          & "$env:ProgramFiles/7-Zip/7z.exe" x signed/vdocable-portable.exe -oportable -y
           if ($LASTEXITCODE) { throw 'Could not unpack portable executable' }
+      - name: Install VDO Cable silently
+        shell: pwsh
+        timeout-minutes: 2
+        run: |
+          $setup = Start-Process ./signed/vdocable-setup.exe -ArgumentList '/S' -WindowStyle Hidden -Wait -PassThru
+          if ($setup.ExitCode) { throw "Installer returned $($setup.ExitCode)" }
+      - name: Match every installed and portable file to the ZIP
+        shell: pwsh
+        timeout-minutes: 3
+        run: |
+          $dir = "$env:ProgramFiles/VDO Cable"
           $root = (Get-Item extracted).FullName
+          if (!(Test-Path "$root/vdocable.exe")) { throw 'Missing application in ZIP' }
           foreach ($file in Get-ChildItem $root -File -Recurse) {
             $relative = [IO.Path]::GetRelativePath($root, $file.FullName)
+            $hash = (Get-FileHash -LiteralPath $file.FullName).Hash
             foreach ($target in $dir,'portable') {
-              if ((Get-FileHash "$target/$relative").Hash -ne (Get-FileHash $file.FullName).Hash) { throw "Payload mismatch: $target/$relative" }
+              if ((Get-FileHash -LiteralPath "$target/$relative").Hash -ne $hash) { throw "Payload mismatch: $target/$relative" }
             }
+            Write-Host "Matched $relative"
           }
           foreach ($name in 'vdocable.exe','uninstall.exe') {
             $sig = Get-AuthenticodeSignature "$dir/$name"
             if ($sig.Status -ne 'Valid' -or !$sig.TimeStamperCertificate -or $sig.SignerCertificate.GetNameInfo('SimpleName', $false) -cne 'Steve Seguin') { throw "Invalid signature $name" }
           }
-          $app = Start-Process "$dir/vdocable.exe" -ArgumentList '--auto-exit-ms 5000' -PassThru
+      - name: Launch the installed app and wait for clean exit
+        shell: pwsh
+        timeout-minutes: 2
+        run: |
+          $app = Start-Process "$env:ProgramFiles/VDO Cable/vdocable.exe" -ArgumentList '--auto-exit-ms 5000' -PassThru
           if (!$app.WaitForInputIdle(15000) -or !$app.WaitForExit(30000) -or $app.ExitCode) { throw 'Application failed' }
+      - name: Uninstall and verify removal of the installed files
+        shell: pwsh
+        timeout-minutes: 2
+        run: |
+          $dir = "$env:ProgramFiles/VDO Cable"
           $remove = Start-Process "$dir/uninstall.exe" -ArgumentList '/S' -WindowStyle Hidden -Wait -PassThru
-          if ($remove.ExitCode -or (Test-Path "$dir/vdocable.exe") -or (Get-ChildItem $dir -Filter *.dll -Recurse -ErrorAction SilentlyContinue)) { throw 'Uninstall failed' }
+          if ($remove.ExitCode) { throw "Uninstaller returned $($remove.ExitCode)" }
+          if (Test-Path -LiteralPath $dir) {
+            $left = Get-ChildItem -LiteralPath $dir -File -Recurse
+            if ($left) { throw "Files left after uninstall: $($left.FullName)" }
+          }
