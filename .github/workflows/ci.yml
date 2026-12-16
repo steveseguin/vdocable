@@ -87,7 +87,8 @@ jobs:
           if-no-files-found: warn
 
   docs-e2e:
-    runs-on: ubuntu-latest
+    # Playwright 1.58.2 cannot install Chromium dependencies on Ubuntu 26.04.
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
 
     steps:
