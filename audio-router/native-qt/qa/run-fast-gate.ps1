@@ -151,7 +151,8 @@ if (-not $SkipPackage) {
             foreach ($format in $formats) {
                 $aliasPath = Join-Path $distRoot "vdocable-$format"
                 $versionedPath = Join-Path $distRoot "vdocable-0.0.0-ci-$format"
-                if ((Get-FileHash -LiteralPath $aliasPath).Hash -ne (Get-FileHash -LiteralPath $versionedPath).Hash) {
+                cmake -E compare_files $aliasPath $versionedPath
+                if ($LASTEXITCODE) {
                     throw "Alias differs from the versioned download: $format"
                 }
                 $target = Join-Path $checkDir $format
@@ -160,7 +161,8 @@ if (-not $SkipPackage) {
                 foreach ($file in Get-ChildItem -LiteralPath $stage -Recurse -File) {
                     $relative = $file.FullName.Substring($stage.Length + 1)
                     $copy = Join-Path $target $relative
-                    if ((Get-FileHash -LiteralPath $copy).Hash -ne (Get-FileHash -LiteralPath $file.FullName).Hash) {
+                    cmake -E compare_files $copy $file.FullName
+                    if ($LASTEXITCODE) {
                         throw "Packaged file differs from the stage: $format/$relative"
                     }
                 }

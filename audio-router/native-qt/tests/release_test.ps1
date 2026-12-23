@@ -90,9 +90,8 @@ exit 0
     Remove-Item -LiteralPath "$qa\fail"
     & "$qa\build-release.ps1" @parameters
     foreach ($format in 'setup.exe','portable.exe','win64.zip') {
-        $aliasHash = (Get-FileHash -LiteralPath "$native\dist\vdocable-$format").Hash
-        $versionHash = (Get-FileHash -LiteralPath "$native\dist\vdocable-1.0.2-$format").Hash
-        if ($versionHash -ne $aliasHash) { throw "Alias mismatch after signing $format" }
+        cmake -E compare_files "$native\dist\vdocable-$format" "$native\dist\vdocable-1.0.2-$format"
+        if ($LASTEXITCODE) { throw "Alias mismatch after signing $format" }
     }
 } finally {
     Pop-Location
