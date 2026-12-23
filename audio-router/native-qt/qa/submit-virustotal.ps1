@@ -1,6 +1,7 @@
 param(
     [string]$DistDir = "",
     [string]$Version = "",
+    [string[]]$FilePaths = @(),
     [switch]$FailOnError = $false
 )
 
@@ -81,8 +82,12 @@ if (-not $curl) {
     exit 0
 }
 
-$allExes = Get-ChildItem -Path $DistDir -File -Filter "*.exe" -ErrorAction SilentlyContinue |
-    Where-Object { $_.Name -like "vdocable*.exe" -and $_.Name -notlike "*uninstall*" }
+if ($FilePaths) {
+    $allExes = Get-Item -LiteralPath $FilePaths | Where-Object { $_.Extension -eq '.exe' }
+} else {
+    $allExes = Get-ChildItem -Path $DistDir -File -Filter "*.exe" -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -like "vdocable*.exe" -and $_.Name -notlike "*uninstall*" }
+}
 
 if ($Version) {
     $stableNames = @("vdocable-setup.exe", "vdocable-portable.exe")

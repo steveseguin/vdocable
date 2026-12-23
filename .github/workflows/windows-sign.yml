@@ -200,15 +200,21 @@ jobs:
         shell: pwsh
         timeout-minutes: 2
         run: |
-          $app = Start-Process "$env:ProgramFiles/VDO Cable/vdocable.exe" -ArgumentList '--auto-exit-ms 5000' -PassThru
+          $app = Start-Process "$env:ProgramFiles/VDO Cable/vdocable.exe" -ArgumentList '--smoke-test --auto-exit-ms 5000' -PassThru
           if (!$app.WaitForInputIdle(15000) -or !$app.WaitForExit(30000) -or $app.ExitCode) { throw 'Application failed' }
       - name: Uninstall and verify removal of the installed files
         shell: pwsh
         timeout-minutes: 2
         run: |
           $dir = "$env:ProgramFiles/VDO Cable"
+          $sentinels = @("$dir/user-file.txt", "$dir/platforms/user-file.txt")
+          foreach ($path in $sentinels) { Set-Content -LiteralPath $path -Value 'keep' }
           $remove = Start-Process "$dir/uninstall.exe" -ArgumentList '/S' -WindowStyle Hidden -Wait -PassThru
           if ($remove.ExitCode) { throw "Uninstaller returned $($remove.ExitCode)" }
+          foreach ($path in $sentinels) {
+            if ((Get-Content -LiteralPath $path) -ne 'keep') { throw "Uninstaller modified $path" }
+            Remove-Item -LiteralPath $path
+          }
           if (Test-Path -LiteralPath $dir) {
             $left = Get-ChildItem -LiteralPath $dir -File -Recurse
             if ($left) { throw "Files left after uninstall: $($left.FullName)" }

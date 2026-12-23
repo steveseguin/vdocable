@@ -210,4 +210,8 @@ if(VDO_CABLE_BUILD_TESTS)
         ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>"
         TIMEOUT 30
     )
+    if(WIN32)
+        add_test(NAME vdocable_release_test COMMAND powershell -NoProfile -ExecutionPolicy Bypass
+            -File "${CMAKE_CURRENT_SOURCE_DIR}/tests/release_test.ps1")
+    endif()
 endif()

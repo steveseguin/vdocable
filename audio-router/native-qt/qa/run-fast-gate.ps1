@@ -139,6 +139,37 @@ if (-not $SkipPackage) {
             throw "Missing required VC runtime DLL in package staging: $crtName"
         }
     }
+    $sevenZip = Resolve-SevenZipExe
+    if ($sevenZip) {
+        Write-Step "Check download aliases and packaged files"
+        $formats = @("win64.zip", "portable.exe")
+        if (Resolve-MakensisPath) { $formats += "setup.exe" }
+        $stage = Split-Path -Parent $stageExe
+        $checkDir = Join-Path $distRoot ("check-" + [guid]::NewGuid().ToString("N"))
+        New-Item -ItemType Directory -Path $checkDir | Out-Null
+        try {
+            foreach ($format in $formats) {
+                $aliasPath = Join-Path $distRoot "vdocable-$format"
+                $versionedPath = Join-Path $distRoot "vdocable-0.0.0-ci-$format"
+                if ((Get-FileHash -LiteralPath $aliasPath).Hash -ne (Get-FileHash -LiteralPath $versionedPath).Hash) {
+                    throw "Alias differs from the versioned download: $format"
+                }
+                $target = Join-Path $checkDir $format
+                & $sevenZip x $aliasPath "-o$target" -y | Out-Null
+                if ($LASTEXITCODE) { throw "Cannot extract $format" }
+                foreach ($file in Get-ChildItem -LiteralPath $stage -Recurse -File) {
+                    $relative = $file.FullName.Substring($stage.Length + 1)
+                    $copy = Join-Path $target $relative
+                    if ((Get-FileHash -LiteralPath $copy).Hash -ne (Get-FileHash -LiteralPath $file.FullName).Hash) {
+                        throw "Packaged file differs from the stage: $format/$relative"
+                    }
+                }
+            }
+        } finally {
+            Remove-Item -LiteralPath $checkDir -Recurse -Force
+        }
+        $results += "- Download aliases and packaged files: PASS"
+    }
     Invoke-SmokeLaunch -ExecutablePath $stageExe -PathValue "C:\Windows\System32;C:\Windows;C:\Windows\System32\Wbem" -TimeoutMs 10000
     $results += "- Packaged smoke launch: PASS"
     $results += "- Packaging: PASS"

@@ -16,6 +16,9 @@ Name "VDO Cable"
 !ifndef OUTFILE
 !define OUTFILE "dist\vdocable-setup.exe"
 !endif
+!ifndef UNINSTALL_FILES
+!error "Build with qa/build-release.ps1 to generate the uninstall file list."
+!endif
 OutFile "${OUTFILE}"
 InstallDir "$PROGRAMFILES64\VDO Cable"
 InstallDirRegKey HKLM "Software\VDOCable" "InstallDir"
@@ -68,31 +71,10 @@ Section "Install"
     Delete /REBOOTOK "$INSTDIR\vdocable.exe"
 
     ClearErrors
-    File "${BUILD_BIN_DIR}\vdocable.exe"
+    File /r "${BUILD_BIN_DIR}\*.*"
     IfErrors 0 +3
-    MessageBox MB_ICONSTOP|MB_OK "VDO Cable is still running or files are locked. Close the app and retry setup."
+    MessageBox MB_ICONSTOP|MB_OK "VDO Cable is still running or files are locked. Close the app and retry setup." /SD IDOK
     Abort
-    File /nonfatal "${BUILD_BIN_DIR}\*.dll"
-    File /nonfatal "${BUILD_BIN_DIR}\vdocable.ico"
-    File /nonfatal "${BUILD_BIN_DIR}\RELEASE-NOTES.txt"
-
-    SetOutPath "$INSTDIR\platforms"
-    File "${BUILD_BIN_DIR}\platforms\qwindows.dll"
-
-    SetOutPath "$INSTDIR\styles"
-    File /nonfatal "${BUILD_BIN_DIR}\styles\qmodernwindowsstyle.dll"
-
-    SetOutPath "$INSTDIR\generic"
-    File /nonfatal "${BUILD_BIN_DIR}\generic\qtuiotouchplugin.dll"
-    SetOutPath "$INSTDIR\imageformats"
-    File /nonfatal "${BUILD_BIN_DIR}\imageformats\qgif.dll"
-    File /nonfatal "${BUILD_BIN_DIR}\imageformats\qico.dll"
-    File /nonfatal "${BUILD_BIN_DIR}\imageformats\qjpeg.dll"
-    SetOutPath "$INSTDIR\networkinformation"
-    File /nonfatal "${BUILD_BIN_DIR}\networkinformation\qnetworklistmanager.dll"
-    SetOutPath "$INSTDIR\tls"
-    File /nonfatal "${BUILD_BIN_DIR}\tls\qcertonlybackend.dll"
-    File /nonfatal "${BUILD_BIN_DIR}\tls\qschannelbackend.dll"
 
     SetOutPath "$INSTDIR"
     CreateDirectory "$SMPROGRAMS\VDO Cable"
@@ -115,20 +97,7 @@ SectionEnd
 Section "Uninstall"
     Call un.EnsureVDOCableClosed
 
-    Delete "$INSTDIR\*.*"
-    RMDir /r "$INSTDIR\platforms"
-    RMDir /r "$INSTDIR\styles"
-    Delete "$INSTDIR\generic\qtuiotouchplugin.dll"
-    Delete "$INSTDIR\imageformats\qgif.dll"
-    Delete "$INSTDIR\imageformats\qico.dll"
-    Delete "$INSTDIR\imageformats\qjpeg.dll"
-    Delete "$INSTDIR\networkinformation\qnetworklistmanager.dll"
-    Delete "$INSTDIR\tls\qcertonlybackend.dll"
-    Delete "$INSTDIR\tls\qschannelbackend.dll"
-    RMDir "$INSTDIR\generic"
-    RMDir "$INSTDIR\imageformats"
-    RMDir "$INSTDIR\networkinformation"
-    RMDir "$INSTDIR\tls"
+    !include "${UNINSTALL_FILES}"
     Delete "$INSTDIR\uninstall.exe"
 
     RMDir "$INSTDIR"

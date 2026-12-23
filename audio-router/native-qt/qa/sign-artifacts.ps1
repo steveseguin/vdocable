@@ -64,7 +64,7 @@ function Resolve-PfxPath([string]$ExplicitPfxPath, [string]$CodeSigningRepoPath)
         $base64Value = $env:SIGNING_CERT_PFX_BASE64
     }
     if (-not [string]::IsNullOrWhiteSpace($base64Value)) {
-        $tempPath = Join-Path ([System.IO.Path]::GetTempPath()) "vdocable-codesign.pfx"
+        $tempPath = Join-Path ([System.IO.Path]::GetTempPath()) ("vdocable-" + [guid]::NewGuid().ToString("N") + ".pfx")
         [System.IO.File]::WriteAllBytes($tempPath, [Convert]::FromBase64String($base64Value))
         return @{
             Path = $tempPath
@@ -97,8 +97,7 @@ function Test-SignatureAcceptable($signature) {
     if (-not $signature -or -not $signature.SignerCertificate) {
         return $false
     }
-    $hardFailures = @("NotSigned", "HashMismatch", "NotSupported", "Incompatible")
-    return -not ($hardFailures -contains [string]$signature.Status)
+    return $signature.Status -eq "Valid" -and $null -ne $signature.TimeStamperCertificate
 }
 
 $nativeQtRoot = Resolve-Path (Join-Path $PSScriptRoot "..")
@@ -106,7 +105,8 @@ if (-not $DistDir) {
     $DistDir = Join-Path $nativeQtRoot "dist"
 }
 
-if (-not (Test-Path $DistDir)) {
+if (!$FilePaths -and !(Test-Path -LiteralPath $DistDir)) {
+    if ($FailOnError) { throw "Missing signing directory: $DistDir" }
     Write-Host "Code signing: dist directory not found ($DistDir); skipping."
     exit 0
 }
@@ -121,38 +121,16 @@ if (-not $signtoolPath) {
     exit 0
 }
 
-$pfxInfo = Resolve-PfxPath -ExplicitPfxPath $PfxPath -CodeSigningRepoPath $CodeSigningRepo
-if (-not $pfxInfo.Path) {
-    $message = "Code signing: no certificate bundle found; skipping."
-    if ($FailOnError) {
-        throw $message
-    }
-    Write-Warning $message
-    exit 0
-}
-
-$password = Resolve-CodeSigningPassword -CodeSigningRepoPath $CodeSigningRepo -ExplicitPassword $Password
-if (-not $password) {
-    $message = "Code signing: certificate password missing; skipping."
-    if ($FailOnError) {
-        throw $message
-    }
-    Write-Warning $message
-    if ($pfxInfo.Temp) {
-        Remove-Item -Path $pfxInfo.Path -Force -ErrorAction SilentlyContinue
-    }
-    exit 0
-}
-
 $allExes = @()
 if ($FilePaths -and $FilePaths.Count -gt 0) {
     foreach ($path in $FilePaths) {
         if ([string]::IsNullOrWhiteSpace($path)) {
             continue
         }
-        if (Test-Path $path) {
-            $allExes += Get-Item (Resolve-Path $path)
+        if (Test-Path -LiteralPath $path -PathType Leaf) {
+            $allExes += Get-Item -LiteralPath $path
         } else {
+            if ($FailOnError) { throw "Missing signing input: $path" }
             Write-Warning "Code signing: file path not found, skipping '$path'"
         }
     }
@@ -170,38 +148,58 @@ if ($FilePaths -and $FilePaths.Count -gt 0) {
     }
 }
 
-$allExes = $allExes | Sort-Object FullName -Unique
+$allExes = @($allExes | Sort-Object FullName -Unique)
 if (-not $allExes) {
+    if ($FailOnError) { throw "No matching EXEs to sign." }
     Write-Host "Code signing: no matching VDO Cable EXEs found; skipping."
-    if ($pfxInfo.Temp) {
-        Remove-Item -Path $pfxInfo.Path -Force -ErrorAction SilentlyContinue
-    }
     exit 0
 }
 
-$failures = @()
-Write-Host "Code signing: signing $($allExes.Count) EXE artifact(s)..."
-foreach ($file in $allExes) {
-    try {
-        Sign-File -signtoolPath $signtoolPath -pfxPath $pfxInfo.Path -password $password -filePath $file.FullName
-        $signature = Get-AuthenticodeSignature -FilePath $file.FullName
-        if (-not (Test-SignatureAcceptable -signature $signature)) {
-            throw "Signature check failed (status=$($signature.Status), message=$($signature.StatusMessage))"
-        }
-        $subject = if ($signature.SignerCertificate) { $signature.SignerCertificate.Subject } else { "(none)" }
-        Write-Host "  PASS $($file.Name) (status=$($signature.Status), signer=$subject)"
-    } catch {
-        $message = $_.Exception.Message
-        Write-Warning "  FAIL $($file.Name): $message"
-        $failures += [pscustomobject]@{
-            Name = $file.Name
-            Error = $message
-        }
+$password = Resolve-CodeSigningPassword -CodeSigningRepoPath $CodeSigningRepo -ExplicitPassword $Password
+if (-not $password) {
+    $message = "Code signing: certificate password missing; skipping."
+    if ($FailOnError) {
+        throw $message
     }
+    Write-Warning $message
+    exit 0
 }
 
-if ($pfxInfo.Temp) {
-    Remove-Item -Path $pfxInfo.Path -Force -ErrorAction SilentlyContinue
+$pfxInfo = Resolve-PfxPath -ExplicitPfxPath $PfxPath -CodeSigningRepoPath $CodeSigningRepo
+if (-not $pfxInfo.Path) {
+    $message = "Code signing: no certificate bundle found; skipping."
+    if ($FailOnError) {
+        throw $message
+    }
+    Write-Warning $message
+    exit 0
+}
+
+try {
+    $failures = @()
+    Write-Host "Code signing: signing $($allExes.Count) EXE artifact(s)..."
+    foreach ($file in $allExes) {
+        try {
+            Sign-File -signtoolPath $signtoolPath -pfxPath $pfxInfo.Path -password $password -filePath $file.FullName
+            $signature = Get-AuthenticodeSignature -FilePath $file.FullName
+            if (-not (Test-SignatureAcceptable -signature $signature)) {
+                throw "Signature check failed (status=$($signature.Status), message=$($signature.StatusMessage))"
+            }
+            $subject = if ($signature.SignerCertificate) { $signature.SignerCertificate.Subject } else { "(none)" }
+            Write-Host "  PASS $($file.Name) (status=$($signature.Status), signer=$subject)"
+        } catch {
+            $message = $_.Exception.Message
+            Write-Warning "  FAIL $($file.Name): $message"
+            $failures += [pscustomobject]@{
+                Name = $file.Name
+                Error = $message
+            }
+        }
+    }
+} finally {
+    if ($pfxInfo.Temp) {
+        Remove-Item -LiteralPath $pfxInfo.Path -Force
+    }
 }
 
 if ($failures.Count -gt 0) {

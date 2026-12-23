@@ -1,5 +1,6 @@
 param(
     [Parameter(Mandatory = $true)]
+    [ValidatePattern('\A[0-9][0-9A-Za-z._+-]*\z')]
     [string]$Version,
     [string]$BuildDir = "build-release",
     [string]$Configuration = "Release",
@@ -33,7 +34,7 @@ if (-not $SkipFastGate) {
 }
 
 Write-Step "Build Release Artifacts"
-& powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "build-release.ps1") -BuildDir $BuildDir -Configuration $Configuration -Version $Version
+& powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "build-release.ps1") -BuildDir $BuildDir -Configuration $Configuration -Version $Version -FailOnSigningError
 if ($LASTEXITCODE -ne 0) {
     throw "build-release.ps1 failed."
 }
@@ -79,9 +80,12 @@ try {
 
 if ($releaseExists) {
     gh release upload $tag $versionedSetup $versionedPortable $versionedZip $stableSetup $stablePortable $stableZip --clobber --repo $Repo
+    if ($LASTEXITCODE -ne 0) { throw "Failed to upload release assets for $tag." }
     gh release edit $tag --repo $Repo --title $title --notes-file $notesPath --latest
+    if ($LASTEXITCODE -ne 0) { throw "Failed to update release $tag." }
 } else {
     gh release create $tag $versionedSetup $versionedPortable $versionedZip $stableSetup $stablePortable $stableZip --repo $Repo --target main --title $title --notes-file $notesPath --latest
+    if ($LASTEXITCODE -ne 0) { throw "Failed to create release $tag." }
 }
 
 Remove-Item -Path $notesPath -Force -ErrorAction SilentlyContinue

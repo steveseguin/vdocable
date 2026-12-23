@@ -8,7 +8,7 @@ Use this flow so the GitHub Pages download buttons and `releases/latest/download
 - `vdocable-portable.exe`
 - `vdocable-win64.zip`
 
-Every tagged release should upload both the versioned assets and these three stable aliases.
+Every tagged release should upload both the versioned assets and these three stable aliases. Each alias is a byte-for-byte copy of its versioned download.
 
 ## Preferred local release flow
 
@@ -27,7 +27,9 @@ This runs:
 - VirusTotal submission
 - GitHub release create or update
 
-The native fast gate must pass the packaged-app launch check from `dist/` with a stripped-down `PATH`; this prevents shipping builds that only work on the developer machine because Qt or VC runtimes are installed globally.
+The native fast gate launches the packaged app from `dist/` with a minimal `PATH` to catch missing Qt or VC runtime files. With NSIS and 7-Zip installed, it also compares every staged file with the extracted installer, portable executable and ZIP.
+
+The publishing script requires NSIS, 7-Zip and successful timestamped signing. It replaces existing release assets for the specified tag. A failed upload stops the script before it updates the release metadata.
 
 ## Local build + package
 
@@ -64,7 +66,7 @@ The release packaging step also copies the VC++ runtime and required Qt support 
 
 ## Dependency checkout
 
-Root-repo CI and release jobs clone `steveseguin/game-capture` into `game-capture/` before building. Local builds still work with a sibling checkout or with `-DVDO_CABLE_GAME_CAPTURE_ROOT=<path>`.
+Root-repo CI and release jobs clone `steveseguin/game-capture` into `game-capture/` before building. Local builds also support a sibling checkout or `-DVDO_CABLE_GAME_CAPTURE_ROOT=<path>`. When Game Capture includes ASIO inputs, CMake fetches its matching cwASIO headers.
 
 ## Route safety checks
 

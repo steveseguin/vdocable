@@ -1,7 +1,9 @@
 param(
     [string]$BuildDir = "build-release",
     [string]$Configuration = "Release",
-    [string]$Version = "0.1.0",
+    [ValidatePattern('\A[0-9][0-9A-Za-z._+-]*\z')]
+    [string]$Version,
+    [ValidateNotNullOrEmpty()]
     [string]$SigningScript,
     [switch]$UsePackagedRuntime,
     [switch]$SkipCodeSigning = $false,
@@ -138,7 +140,7 @@ function Resolve-MakensisPath {
 function Resolve-VcRuntimeDir {
     $roots = @()
     if (-not [string]::IsNullOrWhiteSpace($env:VCINSTALLDIR) -and (Test-Path $env:VCINSTALLDIR)) {
-        $roots += (Resolve-Path (Join-Path $env:VCINSTALLDIR "..\Redist\MSVC")).Path
+        $roots += Join-Path $env:VCINSTALLDIR "Redist\MSVC"
     }
 
     $roots += @(
@@ -168,7 +170,7 @@ function Resolve-VcRuntimeDir {
     return ($candidates |
         Sort-Object {
             try {
-                [version](Split-Path (Split-Path $_ -Parent) -Leaf)
+                [version](Split-Path (Split-Path (Split-Path $_ -Parent) -Parent) -Leaf)
             } catch {
                 [version]"0.0.0.0"
             }
@@ -235,14 +237,45 @@ function Convert-ToNsisVersion([string]$Value) {
     return ($parts -join ".")
 }
 
+function Get-UninstallCommands([string]$StageDir) {
+    # Embed the exact staged paths in the uninstaller. Never delete user-added files.
+    $items = Get-ChildItem -LiteralPath $StageDir -Recurse -Force | Sort-Object FullName -Descending
+    foreach ($item in $items) {
+        $relative = $item.FullName.Substring($StageDir.Length + 1)
+        if ($relative.Contains('$')) { throw "Unsupported NSIS filename: $relative" }
+        $command = if ($item.PSIsContainer) { "RMDir" } else { "Delete" }
+        '{0} "$INSTDIR\{1}"' -f $command, $relative
+    }
+}
+
 function Write-Step([string]$Name) {
     Write-Host ""
     Write-Host "=== $Name ==="
 }
 
+function Invoke-PackageSigning([string[]]$FilePaths) {
+    if (!$FilePaths) { return }
+    if ($SigningScript) {
+        foreach ($file in $FilePaths) {
+            & $SigningScript $file
+            if ($LASTEXITCODE) { throw "Signing script failed for $file." }
+        }
+    } elseif (!$SkipCodeSigning) {
+        & (Join-Path $PSScriptRoot "sign-artifacts.ps1") -FilePaths $FilePaths -FailOnError:$FailOnSigningError
+        if ($LASTEXITCODE) { throw "Code signing failed for $FilePaths." }
+    }
+}
+
 $repoRoot = Resolve-Path (Join-Path $PSScriptRoot "..")
 $workspaceRoot = Resolve-Path (Join-Path $repoRoot "..\..")
 Set-Location $repoRoot
+
+if (!$Version) {
+    if ((Get-Content CMakeLists.txt -Raw) -notmatch 'project\(vdocable VERSION (\d+\.\d+\.\d+)') {
+        throw "Missing VDO Cable project version."
+    }
+    $Version = $Matches[1]
+}
 
 $exePath = Resolve-ExecutablePath -RepoRoot $repoRoot -BuildDir $BuildDir -Configuration $Configuration
 if (-not $exePath) {
@@ -260,6 +293,14 @@ $portableVersionedPath = Join-Path $distRoot "$artifactPrefix-$Version-portable.
 $portableStablePath = Join-Path $distRoot "$artifactPrefix-portable.exe"
 $iconPath = Join-Path $repoRoot "resources\vdocable.ico"
 $qtBinDir = Resolve-QtBinDir
+$sevenZipExe = Resolve-SevenZipExe
+$sevenZipSfx = Resolve-SevenZipSfx
+$portableConfig = Join-Path $repoRoot "portable-sfx-config.txt"
+$makensis = Resolve-MakensisPath
+$canBuildPortable = $sevenZipExe -and $sevenZipSfx -and (Test-Path -LiteralPath $portableConfig)
+if (($SigningScript -or $FailOnSigningError) -and (!$canBuildPortable -or !$makensis)) {
+    throw "Creating signed downloads requires 7-Zip, the SFX config and NSIS."
+}
 
 Write-Step "Stage Artifacts"
 if (Test-Path $stageDir) {
@@ -323,7 +364,7 @@ $qtPluginRoots += @(
 )
 
 $qwindowsTarget = Join-Path $platformsDir "qwindows.dll"
-if (-not (Test-Path $qwindowsTarget)) {
+if (!$UsePackagedRuntime -and -not (Test-Path $qwindowsTarget)) {
     foreach ($root in $qtPluginRoots) {
         $candidate = Join-Path $root "platforms\qwindows.dll"
         if (Test-Path $candidate) {
@@ -337,7 +378,7 @@ if (-not (Test-Path $qwindowsTarget)) {
 }
 
 $styleTarget = Join-Path $stylesDir "qmodernwindowsstyle.dll"
-if (-not (Test-Path $styleTarget)) {
+if (!$UsePackagedRuntime -and -not (Test-Path $styleTarget)) {
     foreach ($root in $qtPluginRoots) {
         $candidate = Join-Path $root "styles\qmodernwindowsstyle.dll"
         if (Test-Path $candidate) {
@@ -362,35 +403,17 @@ $notes = @(
 )
 Set-Content -Path (Join-Path $stageDir "RELEASE-NOTES.txt") -Value $notes -Encoding UTF8
 
-if ($SigningScript) {
-    & $SigningScript (Join-Path $stageDir 'vdocable.exe')
-} elseif (-not $SkipCodeSigning) {
-    Write-Step "Code Signing (Staged Binary)"
-    $signStageArgs = @{
-        FilePaths = @(Join-Path $stageDir "vdocable.exe")
-    }
-    if ($FailOnSigningError) {
-        $signStageArgs.FailOnError = $true
-    }
-    & (Join-Path $PSScriptRoot "sign-artifacts.ps1") @signStageArgs
-    if ($LASTEXITCODE -ne 0 -and $FailOnSigningError) {
-        throw "Code signing failed for staged binary."
-    }
-}
+Invoke-PackageSigning -FilePaths (Join-Path $stageDir 'vdocable.exe')
 
 Write-Step "Zip Package"
 if (Test-Path $zipPath) {
     Remove-Item -Force $zipPath
 }
 Compress-Archive -Path (Join-Path $stageDir "*") -DestinationPath $zipPath -Force
-Copy-Item -Path $zipPath -Destination $zipStablePath -Force
 
 Write-Step "Portable EXE"
-$sevenZipExe = Resolve-SevenZipExe
-$sevenZipSfx = Resolve-SevenZipSfx
-$portableConfig = Join-Path $repoRoot "portable-sfx-config.txt"
 $portableArchive = Join-Path $distRoot "$artifactPrefix-$Version-portable.7z"
-if ($sevenZipExe -and $sevenZipSfx -and (Test-Path $portableConfig)) {
+if ($canBuildPortable) {
     if (Test-Path $portableArchive) {
         Remove-Item -Force $portableArchive
     }
@@ -405,14 +428,12 @@ if ($sevenZipExe -and $sevenZipSfx -and (Test-Path $portableConfig)) {
     if ($LASTEXITCODE -ne 0) {
         throw "Failed to create portable executable SFX."
     }
-    Copy-Item -Path $portableVersionedPath -Destination $portableStablePath -Force
     Remove-Item -Force $portableArchive
 } else {
     Write-Host "7-Zip or portable config missing; skipped portable SFX creation."
 }
 
 Write-Step "NSIS Installer"
-$makensis = Resolve-MakensisPath
 if ($makensis) {
     $numericVersion = Convert-ToNsisVersion -Value $Version
     if (Test-Path $installerVersionedPath) {
@@ -420,40 +441,35 @@ if ($makensis) {
     }
     $signOptions = @()
     if ($SigningScript) { $signOptions += "/DSIGNER=$SigningScript" }
-    & $makensis /V2 @signOptions "/DVERSION=$Version" "/DPRODUCT_VERSION_NUMERIC=$numericVersion" "/DBUILD_BIN_DIR=$stageDir" "/DOUTFILE=$installerVersionedPath" installer.nsi
-    if ($LASTEXITCODE -ne 0) {
-        throw "NSIS installer build failed."
+    $uninstallFiles = [System.IO.Path]::GetTempFileName()
+    try {
+        Get-UninstallCommands $stageDir | Set-Content -LiteralPath $uninstallFiles -Encoding UTF8
+        & $makensis /V2 @signOptions "/DVERSION=$Version" "/DPRODUCT_VERSION_NUMERIC=$numericVersion" "/DBUILD_BIN_DIR=$stageDir" "/DUNINSTALL_FILES=$uninstallFiles" "/DOUTFILE=$installerVersionedPath" installer.nsi
+        if ($LASTEXITCODE -ne 0) {
+            throw "NSIS installer build failed."
+        }
+    } finally {
+        Remove-Item -LiteralPath $uninstallFiles -Force
     }
-    Copy-Item -Path $installerVersionedPath -Destination $installerStablePath -Force
 } else {
     Write-Host "makensis not found; skipped installer build."
 }
 
-if ($SigningScript) {
-    & $SigningScript $installerVersionedPath
-    & $SigningScript $portableVersionedPath
-    Copy-Item $installerVersionedPath $installerStablePath -Force
-    Copy-Item $portableVersionedPath $portableStablePath -Force
-} elseif (-not $SkipCodeSigning) {
-    Write-Step "Code Signing (Release EXEs)"
-    $signDistArgs = @{
-        DistDir = $distRoot
-        Version = $Version
-    }
-    if ($FailOnSigningError) {
-        $signDistArgs.FailOnError = $true
-    }
-    & (Join-Path $PSScriptRoot "sign-artifacts.ps1") @signDistArgs
-    if ($LASTEXITCODE -ne 0 -and $FailOnSigningError) {
-        throw "Code signing failed for release EXEs."
-    }
-}
+$packagedExes = @(
+    if ($makensis) { $installerVersionedPath }
+    if ($canBuildPortable) { $portableVersionedPath }
+)
+Invoke-PackageSigning -FilePaths $packagedExes
 
-if (-not $SkipVirusTotal) {
+# A separate signing operation would give each alias a different timestamp.
+Copy-Item -LiteralPath $zipPath -Destination $zipStablePath -Force
+if ($makensis) { Copy-Item -LiteralPath $installerVersionedPath -Destination $installerStablePath -Force }
+if ($canBuildPortable) { Copy-Item -LiteralPath $portableVersionedPath -Destination $portableStablePath -Force }
+
+if (!$SkipVirusTotal -and $packagedExes) {
     Write-Step "VirusTotal Submission"
     $virusTotalArgs = @{
-        DistDir = $distRoot
-        Version = $Version
+        FilePaths = $packagedExes
     }
     if ($FailOnVirusTotalError) {
         $virusTotalArgs.FailOnError = $true
@@ -467,9 +483,9 @@ if (-not $SkipVirusTotal) {
 Write-Host ""
 Write-Host "Release staging dir: $stageDir"
 Write-Host "Release zip: $zipPath"
-if (Test-Path $portableVersionedPath) {
+if ($canBuildPortable) {
     Write-Host "Release portable: $portableVersionedPath"
 }
-if (Test-Path $installerVersionedPath) {
+if ($makensis) {
     Write-Host "Release installer: $installerVersionedPath"
 }
