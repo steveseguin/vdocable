@@ -10,6 +10,7 @@
 class QListWidget;
 class QLineEdit;
 class QPushButton;
+class QSettings;
 class QSpinBox;
 class QTimer;
 class QVBoxLayout;
@@ -22,7 +23,7 @@ class MainWindow : public QMainWindow {
     Q_OBJECT
 
   public:
-    explicit MainWindow(QWidget *parent = nullptr);
+    explicit MainWindow(QSettings *settings, QWidget *parent = nullptr);
     ~MainWindow() override;
 
   protected:
@@ -33,6 +34,7 @@ class MainWindow : public QMainWindow {
         router::app::SourceInfo source;
         std::unique_ptr<router::app::AudioRoutePublisher> publisher;
         RouteWidget *widget = nullptr;
+        QString livePublishKey;
         QString lastObservedError;
     };
 
@@ -50,6 +52,7 @@ class MainWindow : public QMainWindow {
     QString makeDefaultStreamId(const router::app::SourceInfo &source) const;
     QString routePublishKey(const RouteEntry &route) const;
 
+    QSettings *settings_;
     QListWidget *sourceList_ = nullptr;
     QPushButton *refreshSourcesButton_ = nullptr;
     QPushButton *addRouteButton_ = nullptr;

@@ -19,12 +19,21 @@ set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib)
 set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib)
 set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
-set(VDO_CABLE_GAME_CAPTURE_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../game-capture/native-qt" CACHE PATH "Path to game-capture/native-qt")
+set(game_capture_default "${CMAKE_CURRENT_SOURCE_DIR}/../../game-capture/native-qt")
+if(NOT EXISTS "${game_capture_default}" AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../../../game-capture/native-qt")
+    set(game_capture_default "${CMAKE_CURRENT_SOURCE_DIR}/../../../game-capture/native-qt")
+endif()
+set(VDO_CABLE_GAME_CAPTURE_ROOT "${game_capture_default}" CACHE PATH "Path to game-capture/native-qt")
 
 find_package(Threads REQUIRED)
 find_package(Qt6 REQUIRED COMPONENTS Widgets)
 
 include(FetchContent)
+
+# Opus 1.4 declares CMake 3.1, which CMake 4 no longer accepts.
+if(CMAKE_VERSION VERSION_GREATER_EQUAL 4 AND NOT DEFINED CMAKE_POLICY_VERSION_MINIMUM)
+    set(CMAKE_POLICY_VERSION_MINIMUM 3.5)
+endif()
 
 FetchContent_Declare(
     mbedtls
@@ -104,7 +113,6 @@ if(NOT EXISTS "${GAME_CAPTURE_ROOT}/include/versus/signaling/vdo_signaling.h")
 endif()
 
 set(ROUTER_SOURCES
-    src/main.cpp
     src/app/audio_route_publisher.cpp
     src/ui/main_window.cpp
     src/ui/route_widget.cpp
@@ -124,40 +132,54 @@ set(ROUTER_HEADERS
     include/router/webrtc/audio_webrtc_client.h
 )
 
+add_library(vdocable_core STATIC ${ROUTER_SOURCES} ${ROUTER_HEADERS})
+set_target_properties(vdocable_core PROPERTIES AUTOMOC ON)
+add_executable(vdocable WIN32 src/main.cpp)
+target_link_libraries(vdocable PRIVATE vdocable_core)
 if(WIN32)
-    list(APPEND ROUTER_SOURCES resources/app.rc)
+    target_sources(vdocable PRIVATE resources/app.rc)
+    # Newer Game Capture checkouts share the process capture implementation with ASIO inputs.
+    if(EXISTS "${GAME_CAPTURE_ROOT}/src/audio/asio_input.cpp")
+        FetchContent_Declare(cwasio
+            URL https://codeload.github.com/s13n/cwASIO/zip/a7f1080f3b38df6cd750ffc042f883a24d17ad5d
+            URL_HASH SHA256=c74794376bd6c8a385b37a15c19e3bf4cf85a5045257adb1538ac3f2885c6373
+            SOURCE_SUBDIR headers-only
+        )
+        FetchContent_MakeAvailable(cwasio)
+        target_sources(vdocable_core PRIVATE ${GAME_CAPTURE_ROOT}/src/audio/asio_input.cpp)
+        target_include_directories(vdocable_core PRIVATE "${cwasio_SOURCE_DIR}/src")
+        qt_add_resources(vdocable cwasio_notice PREFIX "/licenses/cwASIO"
+            BASE "${cwasio_SOURCE_DIR}" FILES "${cwasio_SOURCE_DIR}/LICENSE")
+    endif()
 endif()
-
-add_executable(vdocable WIN32 ${ROUTER_SOURCES} ${ROUTER_HEADERS})
-set_target_properties(vdocable PROPERTIES
-    AUTOMOC ON
-    OUTPUT_NAME "vdocable"
-)
 
 target_compile_definitions(vdocable PRIVATE
     APP_VERSION="${PROJECT_VERSION}"
 )
 
-target_include_directories(vdocable PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/include
-    ${GAME_CAPTURE_ROOT}/include
-    ${opus_SOURCE_DIR}/include
-    ${libdatachannel_SOURCE_DIR}/deps/json/include
+target_include_directories(vdocable_core
+    PUBLIC
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${GAME_CAPTURE_ROOT}/include
+    PRIVATE
+        ${opus_SOURCE_DIR}/include
+        ${libdatachannel_SOURCE_DIR}/deps/json/include
 )
 
-target_link_libraries(vdocable PRIVATE
-    Threads::Threads
-    Qt6::Widgets
-    spdlog::spdlog
-    datachannel-static
-    mbedtls
-    mbedx509
-    mbedcrypto
-    opus
+target_link_libraries(vdocable_core
+    PUBLIC Qt6::Widgets
+    PRIVATE
+        Threads::Threads
+        spdlog::spdlog
+        datachannel-static
+        mbedtls
+        mbedx509
+        mbedcrypto
+        opus
 )
 
 if(WIN32)
-    target_link_libraries(vdocable PRIVATE
+    target_link_libraries(vdocable_core PRIVATE
         ole32
         oleaut32
         uuid
@@ -181,4 +203,11 @@ if(VDO_CABLE_BUILD_TESTS)
     target_link_libraries(vdocable_logic_test PRIVATE Threads::Threads)
     target_link_libraries(vdocable_logic_test PRIVATE mbedcrypto)
     add_test(NAME vdocable_logic_test COMMAND vdocable_logic_test)
+    add_executable(vdocable_ui_test tests/main_window_test.cpp)
+    target_link_libraries(vdocable_ui_test PRIVATE vdocable_core)
+    add_test(NAME vdocable_ui_test COMMAND vdocable_ui_test)
+    set_tests_properties(vdocable_ui_test PROPERTIES
+        ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>"
+        TIMEOUT 30
+    )
 endif()

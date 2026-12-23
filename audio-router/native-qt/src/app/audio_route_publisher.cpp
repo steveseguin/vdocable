@@ -99,6 +99,14 @@ bool AudioRoutePublisher::start(const SourceInfo &source, const StartOptions &op
     }
 
     setStatus("Starting capture...");
+    // Windows can assign a saved PID to a different application between refreshes.
+    const auto sources = listAudioSources();
+    if (std::none_of(sources.begin(), sources.end(), [this](const SourceInfo &current) {
+            return router::util::matchesAudioSource(source_, current);
+        })) {
+        setError("Audio source unavailable. Refresh and add the application again.");
+        return false;
+    }
     const auto captureResult = audioCapture_.StartStreamCapture(source_.processId, [this](versus::audio::StreamChunk &&chunk) {
         handleAudioChunk(std::move(chunk));
     });

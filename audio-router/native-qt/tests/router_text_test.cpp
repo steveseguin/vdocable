@@ -32,6 +32,18 @@ int main() {
     source.displayName = "Discord";
     source.executableName = "Discord.exe";
 
+    auto current = source;
+    current.displayName = "Voice chat";
+    current.executableName = "DISCORD.EXE";
+    expect(router::util::matchesAudioSource(source, current), "refresh should retain the selected application");
+    current.processId++;
+    expect(!router::util::matchesAudioSource(source, current), "a different process should not be selected");
+    current.processId = source.processId;
+    current.executableName = "other.exe";
+    expect(!router::util::matchesAudioSource(source, current), "PID reuse must not redirect a saved route");
+    current.executableName.clear();
+    expect(!router::util::matchesAudioSource(source, current), "an unknown executable cannot replace a known source");
+
     expect(router::util::preferredDisplayName(source) == "Discord", "preferred display name should prefer displayName");
     expect(router::util::formatSourceLabel(source) == "Discord [Discord.exe] (PID 4242)", "source label should include pid");
     expect(router::util::sanitizeRouteId(" game-chat / mix ", 64) == "game_chat___mix", "sanitize should normalize separators");
@@ -43,6 +55,10 @@ int main() {
     expect(router::util::effectivePublishedStreamId("mix_bus", "false", "vdo.ninja") == "mix_bus", "unencrypted stream id should stay unchanged");
     expect(router::util::effectivePublishedStreamId("mix_bus", "", "vdo.ninja") == "mix_bus808d64", "encrypted stream id should include deterministic suffix");
     expect(router::util::effectivePublishedStreamId("mix_bus", "roompass", "salt42") == "mix_bus0d7a91", "password and salt should alter effective stream id");
+    expect(router::util::effectivePublishedStreamId("mix_bus", "a+b @#!", "vdo.ninja") == "mix_bus4f3916",
+           "password punctuation should match VDO.Ninja encoding");
+    expect(router::util::effectivePublishedStreamId("mix_bus", "my $ \xC3\xBC?", "vdo.ninja") == "mix_bus790b72",
+           "password encoding should use UTF-8 bytes");
     expect(router::util::effectivePublishedStreamId("mix_bus", "roompass", "salt42") !=
                router::util::effectivePublishedStreamId("mix_bus", "roompass2", "salt42"),
            "different passwords should produce different effective stream ids");

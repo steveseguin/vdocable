@@ -1,6 +1,7 @@
 #include <QApplication>
 #include <QCommandLineOption>
 #include <QCommandLineParser>
+#include <QSettings>
 #include <QTimer>
 
 #include "router/ui/main_window.h"
@@ -23,7 +24,8 @@ int main(int argc, char *argv[]) {
     parser.addOption(autoExitMsOption);
     parser.process(app);
 
-    router::ui::MainWindow window;
+    QSettings settings("VDO.Ninja", "VDOCable");
+    router::ui::MainWindow window(parser.isSet(smokeTestOption) ? nullptr : &settings);
     window.show();
 
     int autoExitMs = parser.value(autoExitMsOption).toInt();

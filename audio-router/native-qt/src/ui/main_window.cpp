@@ -16,6 +16,7 @@
 #include <QPushButton>
 #include <QScrollArea>
 #include <QSettings>
+#include <QSignalBlocker>
 #include <QSpinBox>
 #include <QTimer>
 #include <QVBoxLayout>
@@ -42,8 +43,8 @@ QString sourceListText(const router::app::SourceInfo &source) {
 
 }  // namespace
 
-MainWindow::MainWindow(QWidget *parent)
-    : QMainWindow(parent) {
+MainWindow::MainWindow(QSettings *settings, QWidget *parent)
+    : QMainWindow(parent), settings_(settings) {
     setupUi();
     applyTheme();
     loadSettings();
@@ -296,12 +297,18 @@ void MainWindow::applyTheme() {
 }
 
 void MainWindow::refreshSources() {
+    const int selectedRow = sourceList_->currentRow();
+    const auto selected = selectedRow >= 0 ? sources_.at(selectedRow) : router::app::SourceInfo{};
     sources_ = router::app::AudioRoutePublisher::listAudioSources();
     sourceList_->clear();
     for (const auto &source : sources_) {
         auto *item = new QListWidgetItem(sourceListText(source));
         sourceList_->addItem(item);
+        if (router::util::matchesAudioSource(selected, source)) {
+            sourceList_->setCurrentItem(item);
+        }
     }
+    addRouteButton_->setEnabled(sourceList_->currentRow() >= 0);
 
     std::map<uint32_t, router::app::SourceInfo> sourceMap;
     for (const auto &source : sources_) {
@@ -313,7 +320,7 @@ void MainWindow::refreshSources() {
             continue;
         }
         const auto it = sourceMap.find(route->source.processId);
-        if (it != sourceMap.end()) {
+        if (it != sourceMap.end() && router::util::matchesAudioSource(route->source, it->second)) {
             route->source = it->second;
         }
         route->widget->setSourceLabel(QString::fromStdString(router::app::AudioRoutePublisher::formatSourceLabel(route->source)));
@@ -357,14 +364,20 @@ void MainWindow::addRouteFromSelection() {
 }
 
 void MainWindow::startRoute(RouteEntry &route) {
+    if (route.publisher->isLive()) {
+        return;
+    }
     router::app::StartOptions options;
-    options.streamId = router::util::sanitizeRouteId(route.widget->streamId().toStdString(), 64);
+    options.streamId = router::util::sanitizeRouteId(route.widget->streamId().trimmed().toStdString(), 64);
     if (options.streamId.empty()) {
         options.streamId = makeDefaultStreamId(route.source).toStdString();
         route.widget->setStreamId(QString::fromStdString(options.streamId));
     }
     options.room = route.widget->room().trimmed().toStdString();
     options.password = route.widget->password().trimmed().toStdString();
+    if (router::util::isEncryptionDisabled(options.password)) {
+        options.password = "false";
+    }
     options.label = route.widget->label().trimmed().toStdString();
     if (options.label.empty()) {
         options.label = sourcePrimaryLabel(route.source).toStdString();
@@ -373,7 +386,7 @@ void MainWindow::startRoute(RouteEntry &route) {
     options.server = serverInput_->text().trimmed().isEmpty()
         ? "wss://wss.vdo.ninja"
         : serverInput_->text().trimmed().toStdString();
-    options.salt = saltInput_->text().trimmed().isEmpty()
+    options.salt = options.room.empty() || saltInput_->text().trimmed().isEmpty()
         ? "vdo.ninja"
         : saltInput_->text().trimmed().toStdString();
     options.maxViewers = viewerLimitSpin_->value();
@@ -396,6 +409,11 @@ void MainWindow::startRoute(RouteEntry &route) {
     }
 
     route.widget->setStatusText("Starting...", false);
+    // VdoSignaling retains the previous room's salt across disconnects.
+    if (route.publisher->sourceProcessId() != 0) {
+        route.publisher = std::make_unique<router::app::AudioRoutePublisher>();
+    }
+    route.livePublishKey = publishKey;
     const bool started = route.publisher->start(route.source, options);
     route.widget->setLive(started);
     route.widget->setStatusText(QString::fromStdString(route.publisher->status()),
@@ -453,7 +471,14 @@ void MainWindow::updateRoutes() {
 }
 
 void MainWindow::loadSettings() {
-    QSettings settings("VDO.Ninja", "VDOCable");
+    if (!settings_) {
+        return;
+    }
+    auto &settings = *settings_;
+    // Autosave must wait until the route array and all defaults have been restored.
+    const QSignalBlocker serverBlocker(serverInput_);
+    const QSignalBlocker saltBlocker(saltInput_);
+    const QSignalBlocker viewerLimitBlocker(viewerLimitSpin_);
     serverInput_->setText(settings.value("server", "wss://wss.vdo.ninja").toString());
     saltInput_->setText(settings.value("salt", "vdo.ninja").toString());
     viewerLimitSpin_->setValue(settings.value("maxViewers", 8).toInt());
@@ -499,7 +524,10 @@ void MainWindow::loadSettings() {
 }
 
 void MainWindow::saveSettings() const {
-    QSettings settings("VDO.Ninja", "VDOCable");
+    if (!settings_) {
+        return;
+    }
+    auto &settings = *settings_;
     settings.setValue("server", serverInput_->text().trimmed());
     settings.setValue("salt", saltInput_->text().trimmed());
     settings.setValue("maxViewers", viewerLimitSpin_->value());
@@ -525,12 +553,16 @@ QString MainWindow::makeDefaultStreamId(const router::app::SourceInfo &source) c
 }
 
 QString MainWindow::routePublishKey(const RouteEntry &route) const {
+    if (route.publisher->isLive()) {
+        return route.livePublishKey;
+    }
     const std::string sanitized =
         router::util::sanitizeRouteId(route.widget->streamId().trimmed().toStdString(), 64);
     if (sanitized.empty()) {
         return QString();
     }
-    const std::string salt = saltInput_->text().trimmed().isEmpty()
+    // Only joining a room configures a custom salt on the signaling connection.
+    const std::string salt = route.widget->room().trimmed().isEmpty() || saltInput_->text().trimmed().isEmpty()
         ? "vdo.ninja"
         : saltInput_->text().trimmed().toStdString();
     return QString::fromStdString(router::util::effectivePublishedStreamId(

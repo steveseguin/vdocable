@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <string_view>
 #include <vector>
 
 #include <mbedtls/md.h>
@@ -86,6 +87,16 @@ std::string preferredDisplayName(const router::app::SourceInfo &source) {
     return "Process " + std::to_string(source.processId);
 }
 
+bool matchesAudioSource(const router::app::SourceInfo &expected, const router::app::SourceInfo &current) {
+    if (!expected.processId || expected.processId != current.processId) {
+        return false;
+    }
+    if (!expected.executableName.empty()) {
+        return lowerCopy(expected.executableName) == lowerCopy(current.executableName);
+    }
+    return current.executableName.empty() && expected.displayName == current.displayName;
+}
+
 std::string sanitizeRouteId(const std::string &value, std::size_t maxLength) {
     std::string sanitized = trimCopy(value);
     for (char &ch : sanitized) {
@@ -136,7 +147,23 @@ std::string effectivePublishPassword(const std::string &password) {
         return "";
     }
     const std::string trimmed = trimCopy(password);
-    return trimmed.empty() ? "someEncryptionKey123" : trimmed;
+    if (trimmed.empty()) {
+        return "someEncryptionKey123";
+    }
+    // Match encodeURIComponent on the UTF-8 bytes, as used by VdoSignaling.
+    constexpr std::string_view unescaped = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.!~*'()";
+    constexpr char hex[] = "0123456789ABCDEF";
+    std::string encoded;
+    for (unsigned char ch : trimmed) {
+        if (unescaped.find(static_cast<char>(ch)) != std::string_view::npos) {
+            encoded += static_cast<char>(ch);
+        } else {
+            encoded += '%';
+            encoded += hex[ch >> 4];
+            encoded += hex[ch & 15];
+        }
+    }
+    return encoded;
 }
 
 std::string effectivePublishedStreamId(const std::string &streamId, const std::string &password, const std::string &salt) {
