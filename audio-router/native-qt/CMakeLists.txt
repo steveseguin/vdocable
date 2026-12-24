@@ -118,6 +118,8 @@ set(ROUTER_SOURCES
     src/audio/route_mixer.cpp
     src/webrtc/receiver_report.cpp
     src/ui/main_window.cpp
+    src/ui/route_presets.cpp
+    src/ui/preset_dialog.cpp
     src/ui/route_widget.cpp
     src/util/router_text.cpp
     src/webrtc/audio_webrtc_client.cpp
@@ -183,6 +185,7 @@ target_link_libraries(vdocable_core
 
 if(WIN32)
     target_link_libraries(vdocable_core PRIVATE
+        crypt32
         ole32
         oleaut32
         uuid
@@ -213,7 +216,12 @@ if(VDO_CABLE_BUILD_TESTS)
     add_executable(vdocable_ui_test tests/main_window_test.cpp)
     target_link_libraries(vdocable_ui_test PRIVATE vdocable_core)
     add_test(NAME vdocable_ui_test COMMAND vdocable_ui_test)
-    set_tests_properties(vdocable_ui_test PROPERTIES
+    add_executable(vdocable_preset_test tests/preset_test.cpp)
+    target_link_libraries(vdocable_preset_test PRIVATE vdocable_core)
+    add_test(NAME vdocable_preset_test COMMAND vdocable_preset_test)
+    add_test(NAME vdocable_temporary_test COMMAND vdocable --temporary --auto-exit-ms 150)
+    set_tests_properties(vdocable_preset_test PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+    set_tests_properties(vdocable_ui_test vdocable_preset_test vdocable_temporary_test PROPERTIES
         ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>"
         TIMEOUT 30
     )

@@ -23,11 +23,13 @@ Prerequisites:
 
 ```powershell
 cmake -S . -B build-local -G "Visual Studio 17 2022" -A x64 -DVDO_CABLE_BUILD_TESTS=ON
-cmake --build build-local --config Release --target vdocable vdocable_logic_test vdocable_audio_test vdocable_ui_test vdocable_stream_test
+cmake --build build-local --config Release --target vdocable vdocable_logic_test vdocable_audio_test vdocable_ui_test vdocable_preset_test vdocable_stream_test
 ctest --test-dir build-local -C Release --output-on-failure
 ```
 
 ## QA and packaging
+
+Use `vdocable.exe --temporary` for an interactive check without modifying saved settings. [Route presets](../../README.md#route-presets) explains how to switch setups and recall levels while streaming. CTest exercises preset selection, Windows password migration, missing sources, cancellation, nested mute shortcuts, live recall and an isolated launch. Native registry checks use a separate application ID on the hosted Windows runner.
 
 CTest runs a local signaling server and two routes with simulated 44.1 kHz mono input. Real WebRTC receivers decode the Opus packets. Where available, the test uses the local Windows navigation click in memory to verify signal before and after mute and silence during mute. Otherwise it uses silence and checks packet continuity. The tests also exercise live bitrate changes, viewer limits, disconnects, collisions and recovery without contacting a public signaling or STUN server.
 

@@ -1,8 +1,10 @@
 #include "router/ui/main_window.h"
 
+#include "router/ui/preset_dialog.h"
 #include "router/ui/route_widget.h"
 #include "router/util/router_text.h"
 
+#include <QApplication>
 #include <QCloseEvent>
 #include <QCheckBox>
 #include <QClipboard>
@@ -11,6 +13,7 @@
 #include <QGridLayout>
 #include <QGroupBox>
 #include <QHBoxLayout>
+#include <QKeyEvent>
 #include <QLabel>
 #include <QListWidget>
 #include <QListWidgetItem>
@@ -37,6 +40,7 @@
 namespace router::ui {
 namespace {
 constexpr int MuteShortcutId = 0x5644;
+const QString PasswordRequired = QStringLiteral("Re-enter the password or choose Use Default.");
 
 QString sourcePrimaryLabel(const router::app::SourceInfo &source) {
     return QString::fromStdString(router::util::preferredDisplayName(source));
@@ -55,13 +59,14 @@ QString sourceListText(const router::app::SourceInfo &source) {
 }  // namespace
 
 MainWindow::MainWindow(QSettings *settings, QWidget *parent, SourceProvider sources)
-    : QMainWindow(parent), settings_(settings), sourceProvider_(std::move(sources)) {
+    : QMainWindow(parent), settings_(settings), presets_(settings), sourceProvider_(std::move(sources)) {
     setupUi();
     applyTheme();
     loadSettings();
     updateMasterMute();
     configureMuteShortcut();
     refreshSources();
+    qApp->installEventFilter(this);
 
     routeTimer_ = new QTimer(this);
     routeTimer_->setInterval(250);
@@ -75,17 +80,29 @@ MainWindow::MainWindow(QSettings *settings, QWidget *parent, SourceProvider sour
 }
 
 MainWindow::~MainWindow() {
+    qApp->removeEventFilter(this);
 #ifdef Q_OS_WIN
     if (registeredMute_) {
         UnregisterHotKey(reinterpret_cast<HWND>(winId()), MuteShortcutId);
     }
 #endif
+    // Focus loss can emit editingFinished after the route vector has already
+    // been destroyed by C++ but before Qt has destroyed the child widgets.
+    if (auto *field = focusWidget()) {
+        field->clearFocus();
+    }
     saveSettings();
     for (auto &route : routes_) {
         if (route && route->publisher) {
+            route->widget->disconnect(this);
             route->publisher->stop();
         }
     }
+}
+
+void MainWindow::showTemporaryNotice() {
+    settingsWarning_->setText("Saved settings are in use or unavailable. This temporary window won't save changes.");
+    settingsWarning_->show();
 }
 
 void MainWindow::configureMuteShortcut() {
@@ -118,7 +135,31 @@ bool MainWindow::nativeEvent(const QByteArray &eventType, void *message, qintptr
 }
 #endif
 
+bool MainWindow::eventFilter(QObject *watched, QEvent *event) {
+    // Window shortcuts are suspended by modal dialogs, including nested
+    // confirmation prompts. Limit this override to dialogs owned by this window.
+    if ((event->type() == QEvent::ShortcutOverride || event->type() == QEvent::KeyPress) &&
+        QApplication::activeModalWidget()) {
+        auto *key = static_cast<QKeyEvent *>(event);
+        if (key->key() == Qt::Key_M && key->modifiers() == (Qt::ControlModifier | Qt::ShiftModifier)) {
+            for (QObject *owner = QApplication::activeModalWidget(); owner; owner = owner->parent()) {
+                if (owner == this) {
+                    key->accept();
+                    if (event->type() == QEvent::KeyPress) {
+                        muteAllButton_->setChecked(true);
+                    }
+                    return true;
+                }
+            }
+        }
+    }
+    return QMainWindow::eventFilter(watched, event);
+}
+
 void MainWindow::closeEvent(QCloseEvent *event) {
+    if (auto *field = focusWidget()) {
+        field->clearFocus();
+    }
     saveSettings();
     QMainWindow::closeEvent(event);
 }
@@ -204,7 +245,19 @@ void MainWindow::setupUi() {
 
     auto *routesHeader = new QLabel("Routes", central);
     routesHeader->setObjectName("panelTitle");
-    rightPanel->addWidget(routesHeader);
+    auto *titleRow = new QHBoxLayout();
+    titleRow->addWidget(routesHeader);
+    setupStatus_ = new QLabel(central);
+    setupStatus_->setObjectName("setupStatus");
+    titleRow->addWidget(setupStatus_);
+    titleRow->addStretch();
+    auto *presets = new QPushButton("Presets", central);
+    presets->setProperty("secondary", true);
+    presets->setObjectName("routePresets");
+    presets->setToolTip("Save a setup, load stopped routes or apply levels to matching routes.");
+    connect(presets, &QPushButton::clicked, this, &MainWindow::showPresets);
+    titleRow->addWidget(presets);
+    rightPanel->addLayout(titleRow);
 
     auto *routesHint = new QLabel(
         "Start a route and copy its link to share audio. To reuse a stopped route, select an app and click Replace Source.",
@@ -212,6 +265,11 @@ void MainWindow::setupUi() {
     routesHint->setWordWrap(true);
     routesHint->setObjectName("panelHint");
     rightPanel->addWidget(routesHint);
+    settingsWarning_ = new QLabel(central);
+    settingsWarning_->setObjectName("settingsWarning");
+    settingsWarning_->setWordWrap(true);
+    settingsWarning_->hide();
+    rightPanel->addWidget(settingsWarning_);
 
     auto *bulkRow = new QHBoxLayout();
     startAllButton_ = new QPushButton("Start All", central);
@@ -335,6 +393,8 @@ void MainWindow::applyTheme() {
         QLabel#panelHint {
             color: #b8b09b;
         }
+        QLabel#presetReady { color: #8cedc0; }
+        QLabel#presetWarning, QLabel#setupStatus, QLabel#settingsWarning { color: #ffbb73; }
         QListWidget, QLineEdit, QSpinBox, QComboBox, QGroupBox {
             background: #191d22;
             border: 1px solid #2b323a;
@@ -507,12 +567,13 @@ void MainWindow::refreshSources() {
             continue;
         }
         const auto it = sourceMap.find(route->source.processId);
-        if (it != sourceMap.end() && router::util::matchesAudioSource(route->source, it->second)) {
+        route->available = it != sourceMap.end() && router::util::matchesAudioSource(route->source, it->second);
+        if (route->available) {
             route->source = it->second;
         }
         route->widget->setSourceLabel(QString::fromStdString(router::app::AudioRoutePublisher::formatSourceLabel(route->source)));
     }
-    updateRouteConflictIndicators();
+    updateRoutes();
 }
 
 void MainWindow::filterSources() {
@@ -584,12 +645,34 @@ void MainWindow::attachRoute(std::unique_ptr<RouteEntry> entry) {
         }
         stopRoute(*entryPtr);
         entryPtr->source = sources_[row];
+        entryPtr->available = true;
         entryPtr->widget->setSourceLabel(QString::fromStdString(router::util::formatSourceLabel(entryPtr->source)));
-        updateSelection();
+        updateRoutes();
         saveSettings();
     });
     connect(entry->widget, &RouteWidget::removeRequested, this, [this, entryPtr]() {
         removeRoute(entryPtr);
+    });
+    connect(entry->widget, &RouteWidget::useDefaultRequested, this, [this, entryPtr] {
+        if (!entryPtr->password.locked() || entryPtr->publisher->isRunning()) {
+            return;
+        }
+        if (QMessageBox::question(this, "Use default password",
+                "Discard the unreadable password and use the VDO.Ninja default? The viewing link may change.",
+                QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel) == QMessageBox::Yes) {
+            entryPtr->password = {};
+            entryPtr->widget->setPassword({});
+            saveSettings();
+            updateRoutes();
+        }
+    });
+    connect(entry->widget, &RouteWidget::findSourceRequested, this, [this, entryPtr] {
+        compact_->setChecked(false);
+        refreshSources();
+        sourceList_->setCurrentRow(-1);
+        search_->setText(QString::fromStdString(entryPtr->source.executableName));
+        search_->setFocus();
+        search_->selectAll();
     });
     connect(entry->widget, &RouteWidget::configurationChanged, this, [this]() {
         updateRouteConflictIndicators();
@@ -618,7 +701,11 @@ void MainWindow::applyMix(RouteEntry &route) {
 
 void MainWindow::updateMasterMute() {
     muteAllButton_->setText(muteAllButton_->isChecked() ? "Restore Mix" : "Mute All");
-    setWindowTitle(muteAllButton_->isChecked() ? "VDO Cable - All routes muted" : "VDO Cable");
+    QString title = settings_ ? "VDO Cable" : "VDO Cable - Temporary session";
+    if (muteAllButton_->isChecked()) {
+        title += " - All routes muted";
+    }
+    setWindowTitle(title);
     for (auto &route : routes_) {
         applyMix(*route);
     }
@@ -658,6 +745,11 @@ QString MainWindow::diagnostics() const {
 
 void MainWindow::startRoute(RouteEntry &route) {
     if (route.publisher->isRunning()) {
+        return;
+    }
+    if (route.password.locked()) {
+        compact_->setChecked(false);
+        route.widget->setStatusText(PasswordRequired, true);
         return;
     }
     router::app::StartOptions options;
@@ -731,6 +823,7 @@ void MainWindow::removeRoute(RouteEntry *route) {
     }
 
     (*it)->publisher->stop();
+    (*it)->widget->disconnect(this);
     routeLayout_->removeWidget((*it)->widget);
     (*it)->widget->deleteLater();
     routes_.erase(it);
@@ -740,11 +833,17 @@ void MainWindow::removeRoute(RouteEntry *route) {
 }
 
 void MainWindow::updateRoutes() {
+    int missing = 0;
     for (auto &route : routes_) {
         if (!route) {
             continue;
         }
-        route->widget->setLive(route->publisher->isRunning());
+        const bool running = route->publisher->isRunning();
+        const bool unavailable = !running && !route->available;
+        missing += unavailable;
+        route->widget->setLive(running);
+        route->widget->setSourceMissing(unavailable);
+        route->widget->setPasswordRequired(route->password.locked());
         const QString errorText = QString::fromStdString(route->publisher->lastError());
         auto status = QString::fromStdString(route->publisher->status());
         const auto feedback = route->publisher->feedback();
@@ -752,7 +851,14 @@ void MainWindow::updateRoutes() {
             const int count = feedback.viewers;
             status = count == 1 ? "Live - 1 viewer" : QString("Live - %1 viewers").arg(count);
         }
-        route->widget->setStatusText(status, !errorText.isEmpty() && !route->publisher->isLive());
+        if (unavailable && errorText.isEmpty()) {
+            status = "Source missing";
+        }
+        if (route->password.locked()) {
+            status = PasswordRequired;
+        }
+        route->widget->setStatusText(status, unavailable || route->password.locked() ||
+                                            (!errorText.isEmpty() && !route->publisher->isLive()));
         route->widget->setViewUrl(QString::fromStdString(route->publisher->shareLink()));
         route->widget->setMeter(route->publisher->levels());
         route->widget->setFeedback(feedback);
@@ -765,8 +871,90 @@ void MainWindow::updateRoutes() {
         }
         route->lastObservedError = errorText;
     }
+    setupStatus_->setText(missing ? QString("%1 missing").arg(missing) : QString());
+    setupStatus_->setVisible(missing > 0);
     updateSelection();
     updateRouteConflictIndicators();
+}
+
+RouteSetup MainWindow::currentSetup() const {
+    RouteSetup setup{serverInput_->text().trimmed(), saltInput_->text().trimmed(), viewerLimitSpin_->value()};
+    for (const auto &route : routes_) {
+        auto *widget = route->widget;
+        setup.missingPassword |= route->password.locked();
+        setup.routes.push_back({route->source, widget->streamId().trimmed(), widget->room().trimmed(),
+                                widget->password(), widget->label().trimmed(), widget->mix()});
+    }
+    return setup;
+}
+
+void MainWindow::showPresets() {
+    const auto running = [this] {
+        return std::any_of(routes_.begin(), routes_.end(), [](const auto &route) {
+            return route->publisher->isRunning();
+        });
+    };
+    refreshSources();
+    auto available = sources_;
+    // A live process can release its Windows audio session during silence.
+    // Its publisher still holds the process handle and can safely change gain.
+    for (const auto &route : routes_) {
+        if (!route->available && route->publisher->isRunning()) {
+            available.push_back(route->source);
+        }
+    }
+    PresetDialog dialog(presets_, currentSetup(), std::move(available), running(), this);
+    const auto action = dialog.exec();
+    if (action == PresetDialog::ApplyLevels) {
+        // Sources may have exited while the operator reviewed the preview.
+        refreshSources();
+        const auto levels = matchingLevels(currentSetup(), dialog.selection());
+        if (!levels || std::any_of(routes_.begin(), routes_.end(), [](const auto &route) {
+                return !route->available && !route->publisher->isRunning();
+            })) {
+            QMessageBox::warning(this, "Route presets", "The routes have changed. No levels were applied.");
+            return;
+        }
+        for (size_t i = 0; i < routes_.size(); ++i) {
+            routes_[i]->widget->setMix(levels->at(i));
+            applyMix(*routes_[i]);
+        }
+    } else if (action == PresetDialog::LoadRoutes && !running()) {
+        restoreSetup(dialog.selection());
+        refreshSources();
+    } else {
+        return;
+    }
+    saveSettings();
+}
+
+void MainWindow::restoreSetup(const RouteSetup &setup) {
+    const QSignalBlocker serverBlocker(serverInput_);
+    const QSignalBlocker saltBlocker(saltInput_);
+    const QSignalBlocker viewerLimitBlocker(viewerLimitSpin_);
+    serverInput_->setText(setup.server);
+    saltInput_->setText(setup.salt);
+    viewerLimitSpin_->setValue(setup.maxViewers);
+    for (auto &route : routes_) {
+        route->widget->disconnect(this);
+        routeLayout_->removeWidget(route->widget);
+        delete route->widget;
+    }
+    routes_.clear();
+    emptyRoutes_->setVisible(setup.routes.empty());
+    for (const auto &saved : setup.routes) {
+        auto entry = std::make_unique<RouteEntry>();
+        entry->source = saved.source;
+        entry->publisher = std::make_unique<router::app::AudioRoutePublisher>();
+        entry->widget = new RouteWidget(routeContainer_);
+        entry->widget->setSourceLabel(QString::fromStdString(router::util::formatSourceLabel(saved.source)));
+        entry->widget->setStreamId(saved.streamId);
+        entry->widget->setRoom(saved.room);
+        entry->widget->setPassword(saved.password);
+        entry->widget->setLabelText(saved.label);
+        entry->widget->setMix(saved.mix);
+        attachRoute(std::move(entry));
+    }
 }
 
 void MainWindow::loadSettings() {
@@ -775,52 +963,57 @@ void MainWindow::loadSettings() {
     }
     auto &settings = *settings_;
     // Autosave must wait until the route array and all defaults have been restored.
-    const QSignalBlocker serverBlocker(serverInput_);
-    const QSignalBlocker saltBlocker(saltInput_);
-    const QSignalBlocker viewerLimitBlocker(viewerLimitSpin_);
     const QSignalBlocker muteBlocker(muteAllButton_);
     const QSignalBlocker compactBlocker(compact_);
     const QSignalBlocker shortcutBlocker(globalMute_);
     muteAllButton_->setChecked(settings.value("masterMuted", false).toBool());
     compact_->setChecked(settings.value("compactMixer", false).toBool());
     globalMute_->setChecked(settings.value("globalMuteShortcut", false).toBool());
-    serverInput_->setText(settings.value("server", "wss://wss.vdo.ninja").toString());
-    saltInput_->setText(settings.value("salt", "vdo.ninja").toString());
-    viewerLimitSpin_->setValue(settings.value("maxViewers", 8).toInt());
+    RouteSetup setup{settings.value("server", "wss://wss.vdo.ninja").toString(),
+                     settings.value("salt", "vdo.ninja").toString(), settings.value("maxViewers", 8).toInt()};
 
+    std::vector<RoutePassword> passwords;
     const int routeCount = settings.beginReadArray("routes");
     for (int i = 0; i < routeCount; ++i) {
         settings.setArrayIndex(i);
         router::app::SourceInfo source;
         source.processId = settings.value("processId").toUInt();
+        source.createdAt = settings.value("createdAt").toULongLong();
         source.displayName = settings.value("displayName").toString().toStdString();
         source.executableName = settings.value("executableName").toString().toStdString();
 
-        auto entry = std::make_unique<RouteEntry>();
-        entry->source = source;
-        entry->publisher = std::make_unique<router::app::AudioRoutePublisher>();
-        entry->widget = new RouteWidget(routeContainer_);
-        entry->widget->setSourceLabel(QString::fromStdString(router::app::AudioRoutePublisher::formatSourceLabel(entry->source)));
-        entry->widget->setStreamId(settings.value("streamId").toString());
-        entry->widget->setRoom(settings.value("room").toString());
-        entry->widget->setPassword(settings.value("password").toString());
-        entry->widget->setLabelText(settings.value("label", sourcePrimaryLabel(entry->source)).toString());
-        entry->widget->setMix(audio::checkedMix(settings.value("gainDb", 0).toInt(),
-                                               settings.value("bitrateKbps", audio::DefaultBitrateKbps).toInt(),
-                                               settings.value("mono", false).toBool(),
-                                               settings.value("muted", false).toBool()));
-
-        attachRoute(std::move(entry));
+        const auto mix = audio::checkedMix(settings.value("gainDb", 0).toInt(),
+                                           settings.value("bitrateKbps", audio::DefaultBitrateKbps).toInt(),
+                                           settings.value("mono", false).toBool(),
+                                           settings.value("muted", false).toBool());
+        passwords.push_back(RoutePassword::read(settings));
+        if (passwords.back().locked()) {
+            compact_->setChecked(false);
+        }
+        setup.routes.push_back({source, settings.value("streamId").toString(), settings.value("room").toString(),
+                                passwords.back().value(),
+                                settings.value("label", sourcePrimaryLabel(source)).toString(), mix});
     }
     settings.endArray();
-    updateRouteConflictIndicators();
+    restoreSetup(setup);
+    for (size_t i = 0; i < routes_.size(); ++i) {
+        routes_[i]->password = std::move(passwords[i]);
+    }
 }
 
 void MainWindow::saveSettings() const {
     if (!settings_) {
         return;
     }
-    auto &settings = *settings_;
+    for (auto &route : routes_) {
+        const auto value = route->widget->editingPassword() ? route->password.value() : route->widget->password();
+        if (!route->password.prepare(value)) {
+            settingsWarning_->setText("Windows could not protect a password. Changes have not been saved.");
+            settingsWarning_->show();
+            return;
+        }
+    }
+    QSettings settings(settings_->fileName(), settings_->format());
     settings.setValue("server", serverInput_->text().trimmed());
     settings.setValue("salt", saltInput_->text().trimmed());
     settings.setValue("maxViewers", viewerLimitSpin_->value());
@@ -828,16 +1021,22 @@ void MainWindow::saveSettings() const {
     settings.setValue("compactMixer", compact_->isChecked());
     settings.setValue("globalMuteShortcut", globalMute_->isChecked());
 
-    settings.beginWriteArray("routes");
+    // QSettings leaves old array elements behind when a shorter preset is loaded.
+    const int previous = settings.value("routes/size", 0).toInt();
+    for (int i = previous; i > static_cast<int>(routes_.size()); --i) {
+        settings.remove(QString("routes/%1").arg(i));
+    }
+    settings.beginWriteArray("routes", static_cast<int>(routes_.size()));
     for (int i = 0; i < static_cast<int>(routes_.size()); ++i) {
         settings.setArrayIndex(i);
         const auto &route = routes_[static_cast<size_t>(i)];
         settings.setValue("processId", route->source.processId);
+        settings.setValue("createdAt", qulonglong(route->source.createdAt));
         settings.setValue("displayName", QString::fromStdString(route->source.displayName));
         settings.setValue("executableName", QString::fromStdString(route->source.executableName));
         settings.setValue("streamId", route->widget->streamId().trimmed());
         settings.setValue("room", route->widget->room().trimmed());
-        settings.setValue("password", route->widget->password());
+        route->password.write(settings);
         settings.setValue("label", route->widget->label().trimmed());
         const auto mix = route->widget->mix();
         settings.setValue("gainDb", mix.gainDb);
@@ -846,6 +1045,8 @@ void MainWindow::saveSettings() const {
         settings.setValue("muted", mix.muted);
     }
     settings.endArray();
+    settingsWarning_->setText("Windows could not save the current setup. Check your settings permissions.");
+    settingsWarning_->setVisible(settings.status() != QSettings::NoError);
 }
 
 QString MainWindow::makeDefaultStreamId(const router::app::SourceInfo &source) const {

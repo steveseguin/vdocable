@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "router/app/audio_route_publisher.h"
+#include "router/ui/route_presets.h"
 
 class QCheckBox;
 class QLabel;
@@ -31,8 +32,10 @@ class MainWindow : public QMainWindow {
                         SourceProvider sources = router::app::AudioRoutePublisher::listAudioSources);
     ~MainWindow() override;
     QString diagnostics() const;
+    void showTemporaryNotice();
 
   protected:
+    bool eventFilter(QObject *watched, QEvent *event) override;
     void closeEvent(QCloseEvent *event) override;
 #ifdef Q_OS_WIN
     bool nativeEvent(const QByteArray &eventType, void *message, qintptr *result) override;
@@ -45,6 +48,8 @@ class MainWindow : public QMainWindow {
         RouteWidget *widget = nullptr;
         QString livePublishKey;
         QString lastObservedError;
+        RoutePassword password;
+        bool available = true;
     };
 
     void setupUi();
@@ -63,17 +68,23 @@ class MainWindow : public QMainWindow {
     void removeRoute(RouteEntry *route);
     void updateRoutes();
     void updateRouteConflictIndicators();
+    void showPresets();
+    RouteSetup currentSetup() const;
+    void restoreSetup(const RouteSetup &setup);
     void loadSettings();
     void saveSettings() const;
     QString makeDefaultStreamId(const router::app::SourceInfo &source) const;
     QString routePublishKey(const RouteEntry &route) const;
 
     QSettings *settings_;
+    PresetLibrary presets_;
     SourceProvider sourceProvider_;
     QListWidget *sourceList_ = nullptr;
     QLineEdit *search_ = nullptr;
     QLabel *sourceHint_ = nullptr;
     QLabel *emptyRoutes_ = nullptr;
+    QLabel *setupStatus_ = nullptr;
+    QLabel *settingsWarning_ = nullptr;
     QPushButton *refreshSourcesButton_ = nullptr;
     QPushButton *addRouteButton_ = nullptr;
     QPushButton *startAllButton_ = nullptr;

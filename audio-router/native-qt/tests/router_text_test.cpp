@@ -36,6 +36,15 @@ int main() {
     current.displayName = "Voice chat";
     current.executableName = "DISCORD.EXE";
     expect(router::util::matchesAudioSource(source, current), "refresh should retain the selected application");
+    current.createdAt = 133713371337133713ULL;
+    expect(router::util::matchesAudioSource(source, current), "legacy routes can acquire an instance timestamp");
+    source.createdAt = current.createdAt;
+    expect(router::util::matchesAudioSource(source, current), "same instance should stay bound");
+    ++current.createdAt;
+    expect(!router::util::matchesAudioSource(source, current), "a reused PID in the same app is a new source");
+    current.createdAt = 0;
+    expect(!router::util::matchesAudioSource(source, current), "do not downgrade a known process identity");
+    source.createdAt = 0;
     current.processId++;
     expect(!router::util::matchesAudioSource(source, current), "a different process should not be selected");
     current.processId = source.processId;

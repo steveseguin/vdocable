@@ -56,8 +56,14 @@ std::vector<SourceInfo> AudioRoutePublisher::listAudioSources() {
 
     std::vector<SourceInfo> sources;
     sources.reserve(deduped.size());
-    for (const auto &[_, source] : deduped) {
-        sources.push_back(source);
+    for (auto &[pid, source] : deduped) {
+        std::unique_ptr<void, decltype(&CloseHandle)> process(
+            OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid), CloseHandle);
+        FILETIME created{}, exited{}, kernel{}, user{};
+        if (process && GetProcessTimes(process.get(), &created, &exited, &kernel, &user)) {
+            source.createdAt = (uint64_t(created.dwHighDateTime) << 32) | created.dwLowDateTime;
+        }
+        sources.push_back(std::move(source));
     }
 
     std::sort(sources.begin(), sources.end(), [](const SourceInfo &a, const SourceInfo &b) {

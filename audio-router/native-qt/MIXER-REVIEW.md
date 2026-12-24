@@ -13,6 +13,8 @@ December 2026. This comparison uses product documentation and individual public 
 
 The audio track uses [RTCP report blocks](https://www.rfc-editor.org/rfc/rfc3550#section-6.4.1). Only a report for the route's audio source counts. Reports expire after ten seconds. Each metric shows its highest reported value across viewers, so the two values can come from different people. The amber highlight at 2% loss or 300 ms round-trip time is an attention cue. Round-trip time measures the network path and cannot measure the delay a listener hears.
 
-## What to investigate next
+## Switching shows
 
-For multi-show setups, test whether switching between named sets of routes saves enough setup time to justify another control. Keep source confirmation explicit when processes restart. Local monitoring and physical microphone inputs would also need device selection and feedback prevention, particularly when OBS already monitors the same application.
+Named presets now separate two workflows. Loading a setup replaces stopped routes and lets the operator confirm a replacement process. Applying levels to matching routes keeps viewers and existing mutes in place. The next useful comparison is a rehearsal with two shows, tracking setup time, missed source changes and how often users need a different mix while live.
+
+Local monitoring and physical microphone inputs would also need device selection and feedback prevention, particularly when OBS already monitors the same application.

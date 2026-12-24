@@ -47,6 +47,13 @@ RouteWidget::RouteWidget(QWidget *parent)
     headerLayout->addWidget(sourceLabel_, 1);
     headerLayout->addWidget(feedbackLabel_);
     headerLayout->addWidget(statusLabel_);
+    findButton_ = new QPushButton("Find App", this);
+    findButton_->setObjectName("findSource");
+    findButton_->setProperty("secondary", true);
+    findButton_->setToolTip("Find this application in Sources, then select it and click Replace Source.");
+    findButton_->hide();
+    headerLayout->addWidget(findButton_);
+    connect(findButton_, &QPushButton::clicked, this, &RouteWidget::findSourceRequested);
     outerLayout->addLayout(headerLayout);
 
     form_ = new QWidget(this);
@@ -60,6 +67,7 @@ RouteWidget::RouteWidget(QWidget *parent)
     streamIdInput_->setObjectName("streamId");
     roomInput_ = new QLineEdit(this);
     passwordInput_ = new QLineEdit(this);
+    passwordInput_->setObjectName("routePassword");
     passwordInput_->setEchoMode(QLineEdit::Password);
     labelInput_ = new QLineEdit(this);
 
@@ -68,7 +76,15 @@ RouteWidget::RouteWidget(QWidget *parent)
     formLayout->addWidget(new QLabel("Room", this), 0, 2);
     formLayout->addWidget(roomInput_, 0, 3);
     formLayout->addWidget(new QLabel("Password", this), 1, 0);
-    formLayout->addWidget(passwordInput_, 1, 1);
+    auto *passwordRow = new QHBoxLayout();
+    passwordRow->addWidget(passwordInput_, 1);
+    useDefaultButton_ = new QPushButton("Use Default", this);
+    useDefaultButton_->setObjectName("useDefaultPassword");
+    useDefaultButton_->setProperty("secondary", true);
+    useDefaultButton_->hide();
+    passwordRow->addWidget(useDefaultButton_);
+    formLayout->addLayout(passwordRow, 1, 1);
+    connect(useDefaultButton_, &QPushButton::clicked, this, &RouteWidget::useDefaultRequested);
     formLayout->addWidget(new QLabel("Label", this), 1, 2);
     formLayout->addWidget(labelInput_, 1, 3);
     outerLayout->addWidget(form_);
@@ -204,7 +220,10 @@ RouteWidget::RouteWidget(QWidget *parent)
     connect(openLinkButton_, &QPushButton::clicked, this, &RouteWidget::openLink);
     connect(streamIdInput_, &QLineEdit::textChanged, this, &RouteWidget::configurationChanged);
     connect(roomInput_, &QLineEdit::textChanged, this, &RouteWidget::configurationChanged);
-    connect(passwordInput_, &QLineEdit::textChanged, this, &RouteWidget::configurationChanged);
+    connect(passwordInput_, &QLineEdit::editingFinished, this, [this] {
+        passwordInput_->setModified(false);
+        emit configurationChanged();
+    });
     connect(labelInput_, &QLineEdit::textChanged, this, &RouteWidget::configurationChanged);
 }
 
@@ -243,6 +262,15 @@ void RouteWidget::setRoom(const QString &value) {
 
 void RouteWidget::setPassword(const QString &value) {
     passwordInput_->setText(value);
+    emit configurationChanged();
+}
+
+bool RouteWidget::editingPassword() const {
+    return passwordInput_->hasFocus() && passwordInput_->isModified();
+}
+
+void RouteWidget::setPasswordRequired(bool required) {
+    useDefaultButton_->setVisible(required);
 }
 
 void RouteWidget::setLabelText(const QString &value) {
@@ -399,6 +427,10 @@ void RouteWidget::setLive(bool live) {
 
 void RouteWidget::setReplacementAvailable(bool available) {
     replaceButton_->setEnabled(available && startButton_->isEnabled());
+}
+
+void RouteWidget::setSourceMissing(bool missing) {
+    findButton_->setVisible(missing);
 }
 
 void RouteWidget::copyLink() {

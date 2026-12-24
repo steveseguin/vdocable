@@ -88,7 +88,8 @@ std::string preferredDisplayName(const router::app::SourceInfo &source) {
 }
 
 bool matchesAudioSource(const router::app::SourceInfo &expected, const router::app::SourceInfo &current) {
-    if (!expected.processId || expected.processId != current.processId) {
+    if (!expected.processId || expected.processId != current.processId ||
+        (expected.createdAt && expected.createdAt != current.createdAt)) {
         return false;
     }
     if (!expected.executableName.empty()) {

@@ -29,6 +29,8 @@ class RouteWidget : public QFrame {
     void setStreamId(const QString &value);
     void setRoom(const QString &value);
     void setPassword(const QString &value);
+    bool editingPassword() const;
+    void setPasswordRequired(bool required);
     void setLabelText(const QString &value);
     void setSourceLabel(const QString &value);
     void setStatusText(const QString &text, bool error);
@@ -42,11 +44,14 @@ class RouteWidget : public QFrame {
     void setFeedback(const webrtc::RouteFeedback &feedback);
     void setLive(bool live);
     void setReplacementAvailable(bool available);
+    void setSourceMissing(bool missing);
 
   signals:
     void startRequested();
     void stopRequested();
     void replaceSourceRequested();
+    void findSourceRequested();
+    void useDefaultRequested();
     void removeRequested();
     void configurationChanged();
     void mixChanged();
@@ -65,6 +70,7 @@ class RouteWidget : public QFrame {
     QLineEdit *streamIdInput_ = nullptr;
     QLineEdit *roomInput_ = nullptr;
     QLineEdit *passwordInput_ = nullptr;
+    QPushButton *useDefaultButton_ = nullptr;
     QLineEdit *labelInput_ = nullptr;
     QString viewUrl_;
     QLineEdit *viewUrlInput_ = nullptr;
@@ -83,6 +89,7 @@ class RouteWidget : public QFrame {
     QPushButton *startButton_ = nullptr;
     QPushButton *stopButton_ = nullptr;
     QPushButton *replaceButton_ = nullptr;
+    QPushButton *findButton_ = nullptr;
     QPushButton *removeButton_ = nullptr;
 };
 

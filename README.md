@@ -13,11 +13,25 @@ Local workflows:
 
 ```powershell
 cmake -S audio-router/native-qt -B audio-router/native-qt/build-local -G "Visual Studio 17 2022" -A x64 -DVDO_CABLE_BUILD_TESTS=ON
-cmake --build audio-router/native-qt/build-local --config Release --target vdocable vdocable_logic_test vdocable_audio_test vdocable_ui_test vdocable_stream_test
+cmake --build audio-router/native-qt/build-local --config Release --target vdocable vdocable_logic_test vdocable_audio_test vdocable_ui_test vdocable_preset_test vdocable_stream_test
 ctest --test-dir audio-router/native-qt/build-local -C Release --output-on-failure
 powershell -NoProfile -ExecutionPolicy Bypass -File .\audio-router\native-qt\qa\run-fast-gate.ps1 -BuildDir build-local -Configuration Release
 powershell -NoProfile -ExecutionPolicy Bypass -File .\audio-router\native-qt\qa\run-stability-gate.ps1 -BuildDir build-local -Configuration Release -Iterations 3
 ```
+
+## Route presets
+
+Set up your sources once, then open **Presets**, name the setup and click **Save Preset**. Each preset keeps its own routes, passwords, mix, server, salt and viewer limit. Saving the same name again asks before replacing it. Editing a loaded route leaves the preset unchanged.
+
+- **Apply Levels** changes gain, mono and bitrate while viewers stay connected. Every route must match the saved source and stream settings. Route order can change. Individual mutes and master mute stay in place.
+- **Load Routes** replaces the working setup after all routes stop. The preview lets you select a new instance of a missing app. Loaded routes stay stopped until you start them. Master mute, compact view and the system shortcut remain independent of presets.
+- **Find App** filters Sources for a missing route. Select the correct process and choose **Replace Source**. The app checks process creation time when available to detect a reused Windows process ID.
+
+### Local settings
+
+Run `vdocable.exe --temporary` to try a blank session without reading or saving the usual settings. A second copy opens this way automatically while another window owns the saved setup. Starting a route still publishes audio to the configured service.
+
+Normal saves use [Windows Data Protection](https://learn.microsoft.com/en-us/windows/win32/api/dpapi/nf-dpapi-cryptprotectdata) for named presets and route passwords. Existing password fields are upgraded on save. Keep the original passwords available before switching back to an older build, which cannot read this format. If a password cannot be recovered, the route stays blocked until you re-enter it or explicitly choose **Use Default**. The other working settings, including the server address, remain ordinary local settings.
 
 ## Live mixer
 
