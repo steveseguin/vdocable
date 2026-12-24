@@ -237,15 +237,25 @@ function Convert-ToNsisVersion([string]$Value) {
     return ($parts -join ".")
 }
 
-function Get-UninstallCommands([string]$StageDir) {
-    # Embed the exact staged paths in the uninstaller. Never delete user-added files.
+function Get-InstallerManifest([string]$StageDir) {
+    # Use the same exact paths for fresh-install conflict checks and removal.
     $items = Get-ChildItem -LiteralPath $StageDir -Recurse -Force | Sort-Object FullName -Descending
+    '!macro CheckDestination'
+    foreach ($file in $items) {
+        if ($file.PSIsContainer) { continue }
+        $relative = $file.FullName.Substring($StageDir.Length + 1)
+        if ($relative.Contains('$')) { throw "Unsupported NSIS filename: $relative" }
+        'IfFileExists "$INSTDIR\{0}" conflict' -f $relative
+    }
+    '!macroend'
+    '!macro RemovePayload'
     foreach ($item in $items) {
         $relative = $item.FullName.Substring($StageDir.Length + 1)
         if ($relative.Contains('$')) { throw "Unsupported NSIS filename: $relative" }
         $command = if ($item.PSIsContainer) { "RMDir" } else { "Delete" }
         '{0} "$INSTDIR\{1}"' -f $command, $relative
     }
+    '!macroend'
 }
 
 function Write-Step([string]$Name) {
@@ -443,7 +453,7 @@ if ($makensis) {
     if ($SigningScript) { $signOptions += "/DSIGNER=$SigningScript" }
     $uninstallFiles = [System.IO.Path]::GetTempFileName()
     try {
-        Get-UninstallCommands $stageDir | Set-Content -LiteralPath $uninstallFiles -Encoding UTF8
+        Get-InstallerManifest $stageDir | Set-Content -LiteralPath $uninstallFiles -Encoding UTF8
         & $makensis /V2 @signOptions "/DVERSION=$Version" "/DPRODUCT_VERSION_NUMERIC=$numericVersion" "/DBUILD_BIN_DIR=$stageDir" "/DUNINSTALL_FILES=$uninstallFiles" "/DOUTFILE=$installerVersionedPath" installer.nsi
         if ($LASTEXITCODE -ne 0) {
             throw "NSIS installer build failed."

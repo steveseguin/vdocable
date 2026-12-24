@@ -44,6 +44,7 @@ VIAddVersionKey "LegalCopyright" "Copyright (c) 2026"
 !insertmacro MUI_UNPAGE_INSTFILES
 
 !insertmacro MUI_LANGUAGE "English"
+!include "${UNINSTALL_FILES}"
 
 !macro RemoveInstalledApp
     ; A portable copy may be live. Never kill unrelated processes by name.
@@ -59,28 +60,32 @@ VIAddVersionKey "LegalCopyright" "Copyright (c) 2026"
 
 Section "Install"
     SetShellVarContext all
-    ; Never overwrite a different program's uninstaller or shared DLLs.
+    ; Only one machine-wide installation owns the shortcuts and registry.
     ReadRegStr $0 HKLM "Software\VDOCable" "InstallDir"
     StrCmp $0 "$INSTDIR" ready
-    FindFirst $0 $1 "$INSTDIR\*"
-    checkEntry:
-        StrCmp $1 "" empty
-        StrCmp $1 "." nextEntry
-        StrCmp $1 ".." nextEntry
-        FindClose $0
-        MessageBox MB_ICONSTOP|MB_OK "Choose an empty folder or the existing VDO Cable installation." /SD IDOK
+    StrCmp $0 "" fresh
+    IfFileExists "$0\vdocable.exe" different
+    IfFileExists "$0\uninstall.exe" different fresh
+    different:
+        MessageBox MB_ICONSTOP|MB_OK "VDO Cable is installed in $0. Upgrade there or uninstall it before choosing another folder." /SD IDOK
         SetErrorLevel 1
         Abort
-    nextEntry:
-        FindNext $0 $1
-        Goto checkEntry
-    empty:
-        FindClose $0
+    fresh:
+        ; A previous uninstall may have left the user's own files here.
+        IfFileExists "$INSTDIR\uninstall.exe" conflict
+        !insertmacro CheckDestination
+        Goto ready
+    conflict:
+        MessageBox MB_ICONSTOP|MB_OK "Setup would overwrite existing files. Choose a different folder." /SD IDOK
+        SetErrorLevel 1
+        Abort
     ready:
     ; Upgrade in place. Legacy uninstallers deleted every file in the
     ; destination, including files the user added after installation.
     !insertmacro RemoveInstalledApp
     SetOutPath "$INSTDIR"
+    ; Allow setup to resume here after an interrupted first extraction.
+    WriteRegStr HKLM "Software\VDOCable" "InstallDir" "$INSTDIR"
 
     ClearErrors
     File /r "${BUILD_BIN_DIR}\*.*"
@@ -94,7 +99,6 @@ Section "Install"
     CreateShortcut "$SMPROGRAMS\VDO Cable\Uninstall.lnk" "$INSTDIR\uninstall.exe"
     CreateShortcut "$DESKTOP\VDO Cable.lnk" "$INSTDIR\vdocable.exe" "" "$INSTDIR\vdocable.exe"
 
-    WriteRegStr HKLM "Software\VDOCable" "InstallDir" "$INSTDIR"
     WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\VDOCable" "DisplayName" "VDO Cable"
     WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\VDOCable" "UninstallString" '"$INSTDIR\uninstall.exe"'
     WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\VDOCable" "DisplayVersion" "${VERSION}"
@@ -108,9 +112,15 @@ SectionEnd
 
 Section "Uninstall"
     SetShellVarContext all
+    ReadRegStr $0 HKLM "Software\VDOCable" "InstallDir"
+    StrCmp $0 "$INSTDIR" owned
+    MessageBox MB_ICONSTOP|MB_OK "Run the uninstaller from the registered VDO Cable installation." /SD IDOK
+    SetErrorLevel 1
+    Abort
+    owned:
     !insertmacro RemoveInstalledApp
 
-    !include "${UNINSTALL_FILES}"
+    !insertmacro RemovePayload
     Delete "$INSTDIR\uninstall.exe"
 
     RMDir "$INSTDIR"

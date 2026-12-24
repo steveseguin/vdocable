@@ -26,6 +26,13 @@ Invoke-SetupStep "$dist\vdocable-setup.exe" "/S /D=$other" -ExpectFailure
 if ((Get-Content -LiteralPath "$other\uninstall.exe") -ne 'keep' -or (Test-Path "$other\vdocable.exe")) {
     throw 'Setup overwrote an unrelated application.'
 }
+$collision = Join-Path $other 'conflict'
+New-Item -ItemType Directory -Path "$collision\platforms" -Force | Out-Null
+Set-Content -LiteralPath "$collision\platforms\qwindows.dll" -Value 'keep'
+Invoke-SetupStep "$dist\vdocable-setup.exe" "/S /D=$collision" -ExpectFailure
+if ((Get-Content -LiteralPath "$collision\platforms\qwindows.dll") -ne 'keep') {
+    throw 'Setup overwrote an unrelated library.'
+}
 
 foreach ($operation in 'install', 'upgrade') {
     Invoke-SetupStep "$dist\vdocable-setup.exe"
@@ -39,6 +46,15 @@ foreach ($operation in 'install', 'upgrade') {
         if ($LASTEXITCODE) { throw "File mismatch after $operation for $relative" }
     }
     if ($operation -eq 'install') {
+        $second = Join-Path $other 'second'
+        Invoke-SetupStep "$dist\vdocable-setup.exe" "/S /D=$second" -ExpectFailure
+        if (Test-Path "$second\vdocable.exe") { throw 'Setup created a second installation.' }
+        Copy-Item -LiteralPath "$dir\uninstall.exe" -Destination $collision
+        # Run in place so the test observes the uninstaller's own exit code.
+        Invoke-SetupStep "$collision\uninstall.exe" "/S _?=$collision" -ExpectFailure
+        if ((Get-Content -LiteralPath "$collision\platforms\qwindows.dll") -ne 'keep') {
+            throw 'A misplaced uninstaller removed an unrelated library.'
+        }
         Set-Content -LiteralPath "$dir\user.txt" -Value 'keep'
         Set-Content -LiteralPath "$dir\platforms\user.txt" -Value 'keep'
         Set-Content -LiteralPath "$dir\RELEASE-NOTES.txt" -Value 'previous version'
@@ -55,13 +71,19 @@ foreach ($operation in 'install', 'upgrade') {
 }
 . (Join-Path $PSScriptRoot '..\qa\smoke-launch.ps1')
 Invoke-SmokeLaunch -ExecutablePath "$dir\vdocable.exe" -PathValue "$env:SystemRoot\System32;$env:SystemRoot"
-Invoke-SetupStep "$dir\uninstall.exe"
-foreach ($path in $shortcuts) {
-    if (Test-Path -LiteralPath $path) { throw "Shortcut remained after uninstall at $path" }
-}
-foreach ($path in "$dir\user.txt", "$dir\platforms\user.txt") {
-    if ((Get-Content -LiteralPath $path) -ne 'keep') { throw "User file changed at $path" }
-}
-if (@(Get-ChildItem -LiteralPath $dir -File -Recurse -Force).Count -ne 2) {
-    throw 'Installed files remained after uninstall.'
+foreach ($operation in 'uninstall', 'reinstall') {
+    if ($operation -eq 'reinstall') {
+        Invoke-SetupStep "$dist\vdocable-setup.exe"
+        Invoke-SmokeLaunch -ExecutablePath "$dir\vdocable.exe" -PathValue "$env:SystemRoot\System32;$env:SystemRoot"
+    }
+    Invoke-SetupStep "$dir\uninstall.exe"
+    foreach ($path in $shortcuts) {
+        if (Test-Path -LiteralPath $path) { throw "Shortcut remained after uninstall at $path" }
+    }
+    foreach ($path in "$dir\user.txt", "$dir\platforms\user.txt") {
+        if ((Get-Content -LiteralPath $path) -ne 'keep') { throw "User file changed at $path" }
+    }
+    if (@(Get-ChildItem -LiteralPath $dir -File -Recurse -Force).Count -ne 2) {
+        throw 'Installed files remained after uninstall.'
+    }
 }
