@@ -49,7 +49,9 @@ class RouteWidget : public QFrame {
     QLineEdit *roomInput_ = nullptr;
     QLineEdit *passwordInput_ = nullptr;
     QLineEdit *labelInput_ = nullptr;
+    QString viewUrl_;
     QLineEdit *viewUrlInput_ = nullptr;
+    QPushButton *showLinkButton_ = nullptr;
     QProgressBar *meterBar_ = nullptr;
     QPushButton *copyLinkButton_ = nullptr;
     QPushButton *openLinkButton_ = nullptr;

@@ -23,6 +23,7 @@ Route safety and signaling behavior:
 
 - The app checks the saved process ID and executable before capture. When that process exits, its route stops. To reuse the same link after an app restart, select the new process under **Sources**, click **Replace Source** on the stopped route, then click **Start**. The stream ID, room, password and label stay in place.
 - Each live route shows how many viewers have an open audio track. Unanswered requests expire and release their viewer slots.
+- Links containing a custom password stay hidden on screen. **Hold to Show** reveals the link for up to ten seconds. **Copy Link** includes the password, and **Open** sends the full link to your browser.
 - Start All leaves live routes connected.
 - The UI blocks duplicate local Stream IDs based on the effective published ID, including password/salt hashing behavior.
 - Server collision alerts such as `streamid-already-published` stop the affected route and surface a warning.

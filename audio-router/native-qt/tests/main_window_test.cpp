@@ -9,6 +9,7 @@
 #include <QSettings>
 #include <QSpinBox>
 #include <QTemporaryDir>
+#include <QTimer>
 
 #include <cstdlib>
 #include <iostream>
@@ -69,15 +70,40 @@ int main(int argc, char *argv[]) {
         routes[1]->setStatusText("Live - 1 viewer", false);
         const auto *viewerStatus = routes[1]->findChild<QLabel *>("routeStatus");
         expect(viewerStatus && !viewerStatus->wordWrap(), "short live status should fit on one line");
+        const auto *link = routes[1]->findChild<QLineEdit *>("viewUrl");
+        auto *showLink = routes[1]->findChild<QPushButton *>("showLink");
+        auto *copy = routes[1]->findChild<QPushButton *>("copyLink");
+        auto *open = routes[1]->findChild<QPushButton *>("openLink");
+        const QString privateLink = "https://vdo.ninja/?view=edited&room=studio&solo&password=a%2Bb";
+        routes[1]->setViewUrl(privateLink);
+        expect(link->text().isEmpty() && showLink->isVisible() && copy->isEnabled() && open->isEnabled(),
+               "password links should be hidden but usable");
+        showLink->pressed();
+        routes[1]->setViewUrl(privateLink);
+        expect(link->text() == privateLink, "a held preview should survive status updates");
+        showLink->released();
+        expect(link->text().isEmpty(), "release must hide the password again");
+        showLink->pressed();
+        auto *timer = routes[1]->findChild<QTimer *>("linkPreviewTimer");
+        expect(timer && timer->isActive() && timer->interval() == 10000, "password preview should time out");
+        QMetaObject::invokeMethod(timer, "timeout");
+        expect(link->text().isEmpty(), "timeout must conceal an abandoned preview");
         const auto preview = qEnvironmentVariable("VDO_TEST_PREVIEW");
         if (!preview.isEmpty()) {
             window.resize(1200, 820);
             routes[1]->setLive(true);
             routes[1]->setMeter(0.19f, 0.57f);
-            routes[1]->setViewUrl("https://vdo.ninja/?view=edited&room=studio");
             app.processEvents();
             expect(window.grab().save(preview), "failed to save example route preview");
         }
+        const QString publicLink = "https://vdo.ninja/?view=edited&password=false";
+        routes[1]->setViewUrl(publicLink);
+        expect(link->text() == publicLink && showLink->isHidden(), "public links should be readable");
+        routes[1]->setViewUrl(privateLink);
+        showLink->pressed();
+        routes[1]->setViewUrl({});
+        expect(link->text().isEmpty() && showLink->isHidden() && !copy->isEnabled() && !open->isEnabled(),
+               "a stopped route must clear the link even during preview");
         routes[0]->setLive(true);
         expect(!replace->isEnabled(), "cannot change a live route's source");
         routes[0]->setLive(false);
