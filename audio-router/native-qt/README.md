@@ -23,13 +23,13 @@ Prerequisites:
 
 ```powershell
 cmake -S . -B build-local -G "Visual Studio 17 2022" -A x64 -DVDO_CABLE_BUILD_TESTS=ON
-cmake --build build-local --config Release --target vdocable vdocable_logic_test vdocable_ui_test vdocable_stream_test
+cmake --build build-local --config Release --target vdocable vdocable_logic_test vdocable_audio_test vdocable_ui_test vdocable_stream_test
 ctest --test-dir build-local -C Release --output-on-failure
 ```
 
 ## QA and packaging
 
-CTest runs a local signaling server and two routes with simulated 44.1 kHz mono input. Real WebRTC receivers decode the Opus packets. The tests exercise viewer limits, disconnects, collisions and recovery without contacting a public signaling or STUN server.
+CTest runs a local signaling server and two routes with simulated 44.1 kHz mono input. Real WebRTC receivers decode the Opus packets. Where available, the test uses the local Windows navigation click in memory to verify signal before and after mute and silence during mute. Otherwise it uses silence and checks packet continuity. The tests also exercise live bitrate changes, viewer limits, disconnects, collisions and recovery without contacting a public signaling or STUN server.
 
 On a Windows PC with a working audio output, run the same checks with WASAPI process loopback. This test starts two silent child processes and verifies that closing a source ends its route. Include the Qt runtime directory in `PATH`.
 
@@ -38,7 +38,7 @@ cmake --build build-local --config Release --target vdocable_wasapi_test
 .\build-local\bin\Release\vdocable_wasapi_test.exe
 ```
 
-After running `npm ci` at the repository root, run the browser check from this directory. It launches Microsoft Edge with a temporary profile and checks for incoming Opus audio. Use `vdocable_wasapi_test.exe` in place of `vdocable_stream_test.exe` to include real Windows capture.
+After running `npm ci` at the repository root, run the browser check from this directory. It launches Microsoft Edge with a temporary profile and checks for incoming Opus audio and receiver feedback. Use `vdocable_wasapi_test.exe` in place of `vdocable_stream_test.exe` to include real Windows capture.
 
 ```powershell
 $env:VDO_TEST_PUBLISHER = (Resolve-Path .\build-local\bin\Release\vdocable_stream_test.exe).Path
