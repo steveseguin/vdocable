@@ -38,7 +38,7 @@ endif()
 FetchContent_Declare(
     mbedtls
     GIT_REPOSITORY https://github.com/Mbed-TLS/mbedtls.git
-    GIT_TAG v3.5.0
+    GIT_TAG v3.6.8
 )
 set(ENABLE_TESTING OFF CACHE BOOL "" FORCE)
 set(ENABLE_PROGRAMS OFF CACHE BOOL "" FORCE)
@@ -69,7 +69,8 @@ endif()
 FetchContent_Declare(
     libdatachannel
     GIT_REPOSITORY https://github.com/paullouisageneau/libdatachannel.git
-    GIT_TAG v0.24.0
+    # Includes the Mbed TLS datagram length fix for Chromium DTLS handshakes.
+    GIT_TAG v0.24.9
 )
 set(NO_MEDIA OFF CACHE BOOL "" FORCE)
 set(USE_MBEDTLS ON CACHE BOOL "" FORCE)

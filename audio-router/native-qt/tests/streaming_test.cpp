@@ -163,7 +163,7 @@ struct Server {
         });
     }
 
-    std::shared_ptr<Socket> accept(const std::string &stream) {
+    std::shared_ptr<Socket> nextClient() {
         std::shared_ptr<Socket> socket;
         waitFor([&] {
             std::lock_guard lock(clients->mutex);
@@ -173,13 +173,54 @@ struct Server {
             socket = clients->pending.front();
             clients->pending.pop_front();
             return true;
-        }, "no WebSocket connection for " + stream);
+        }, "timed out waiting for a local WebSocket client");
+        return socket;
+    }
+
+    std::shared_ptr<Socket> accept(const std::string &stream) {
+        auto socket = nextClient();
         json seed;
         waitFor([&] { seed = socket->take("request"); return !seed.empty(); }, "route did not publish");
         check(seed.at("request") == "seed" && seed.at("streamID") == stream, "wrong published stream");
         return socket;
     }
 };
+
+// A real browser exercises a different DTLS implementation than a second
+// libdatachannel peer. Relay only this test stream on the loopback socket.
+void exerciseBrowser(bool hardware) {
+    Source source(hardware);
+    Server server;
+    router::app::StartOptions options;
+    options.server = "ws://127.0.0.1:" + std::to_string(server.server.port());
+    options.password = "false";
+    options.streamId = "browser";
+    options.iceServers.clear();
+    AudioRoutePublisher route;
+    check(route.start(source.info, options), "could not start the browser route");
+    auto publisher = server.accept("browser");
+    std::cout << "VIEWER_PORT=" << server.server.port() << std::endl;
+    auto browser = server.nextClient();
+    waitFor([&] { return !browser->take("ready").empty(); }, "browser WebSocket did not open");
+    publisher->play("viewer");
+    browser->send(publisher->offer("viewer"));
+    waitFor([&] {
+        for (auto field : {"candidate", "description"}) {
+            auto message = browser->take(field);
+            if (!message.empty()) {
+                publisher->send(message);
+            }
+        }
+        auto candidate = publisher->take("candidate");
+        if (!candidate.empty()) {
+            browser->send(candidate);
+        }
+        return !browser->take("receivedAudio").empty();
+    }, "browser did not receive audio", 20s);
+    check(route.viewerCount() == 1, "browser was not counted");
+    publisher->send({{"UUID", "viewer"}, {"bye", true}});
+    waitFor([&] { return route.viewerCount() == 0; }, "browser slot was not released");
+}
 
 struct Viewer {
     struct Receiver {
@@ -369,10 +410,15 @@ int main(int argc, char **argv) {
             return silentSource();
         }
 #ifdef VDO_TEST_WASAPI
-        exercise(true);
+        constexpr bool hardware = true;
 #else
-        exercise(false);
+        constexpr bool hardware = false;
 #endif
+        if (app.arguments().contains("--browser")) {
+            exerciseBrowser(hardware);
+        } else {
+            exercise(hardware);
+        }
         return 0;
     } catch (const std::exception &e) {
         std::cerr << "FAIL: " << e.what() << std::endl;

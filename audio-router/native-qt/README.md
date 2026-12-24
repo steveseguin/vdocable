@@ -31,14 +31,18 @@ ctest --test-dir build-local -C Release --output-on-failure
 
 CTest runs a local signaling server and two routes with simulated 44.1 kHz mono input. Real WebRTC receivers decode the Opus packets. The tests exercise viewer limits, disconnects, collisions and recovery without contacting a public signaling or STUN server.
 
-On a Windows PC with a working audio output, run the same checks with WASAPI process loopback. This test starts two silent child processes and verifies that closing a source ends its route.
+On a Windows PC with a working audio output, run the same checks with WASAPI process loopback. This test starts two silent child processes and verifies that closing a source ends its route. Include the Qt runtime directory in `PATH`.
 
 ```powershell
 cmake --build build-local --config Release --target vdocable_wasapi_test
-. .\qa\smoke-launch.ps1
-$test = (Resolve-Path .\build-local\bin\Release\vdocable_wasapi_test.exe).Path
-$env:PATH = Get-SmokeLaunchPath $test
-& $test
+.\build-local\bin\Release\vdocable_wasapi_test.exe
+```
+
+After running `npm ci` at the repository root, run the browser check from this directory. It launches Microsoft Edge with a temporary profile and checks for incoming Opus audio. Use `vdocable_wasapi_test.exe` in place of `vdocable_stream_test.exe` to include real Windows capture.
+
+```powershell
+$env:VDO_TEST_PUBLISHER = (Resolve-Path .\build-local\bin\Release\vdocable_stream_test.exe).Path
+node --test .\tests\browser.test.js
 ```
 
 To verify the unsigned downloads, run the packaging checks below.

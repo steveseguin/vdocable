@@ -79,6 +79,18 @@ jobs:
         run: |
           .\audio-router\native-qt\tests\installer_test.ps1
 
+      - name: Check WebRTC audio in Microsoft Edge
+        timeout-minutes: 4
+        shell: pwsh
+        run: |
+          npm ci --ignore-scripts
+          if ($LASTEXITCODE) { throw 'Could not install Playwright' }
+          Set-Location audio-router/native-qt
+          . .\qa\smoke-launch.ps1
+          $env:VDO_TEST_PUBLISHER = (Resolve-Path .\build-ci\bin\Release\vdocable_stream_test.exe).Path
+          $env:PATH = Get-SmokeLaunchPath $env:VDO_TEST_PUBLISHER
+          node --test .\tests\browser.test.js
+
       - name: Upload QA reports
         if: always()
         uses: actions/upload-artifact@v4
