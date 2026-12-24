@@ -14,6 +14,7 @@
 #include <QLineEdit>
 #include <QMessageBox>
 #include <QPushButton>
+#include <QScreen>
 #include <QScrollArea>
 #include <QSettings>
 #include <QSignalBlocker>
@@ -43,8 +44,8 @@ QString sourceListText(const router::app::SourceInfo &source) {
 
 }  // namespace
 
-MainWindow::MainWindow(QSettings *settings, QWidget *parent)
-    : QMainWindow(parent), settings_(settings) {
+MainWindow::MainWindow(QSettings *settings, QWidget *parent, SourceProvider sources)
+    : QMainWindow(parent), settings_(settings), sourceProvider_(std::move(sources)) {
     setupUi();
     applyTheme();
     loadSettings();
@@ -77,7 +78,7 @@ void MainWindow::closeEvent(QCloseEvent *event) {
 
 void MainWindow::setupUi() {
     setWindowTitle("VDO Cable");
-    resize(1360, 860);
+    resize(QSize(1360, 860).boundedTo(screen()->availableGeometry().size() - QSize(32, 64)));
 
     auto *central = new QWidget(this);
     auto *rootLayout = new QHBoxLayout(central);
@@ -92,7 +93,7 @@ void MainWindow::setupUi() {
     leftPanel->addWidget(sourceHeader);
 
     auto *sourceHint = new QLabel(
-        "Active Windows audio sessions. Add one route per application you want to publish to its own VDO.Ninja stream.",
+        "Play audio in an app, then select it here and click Add Route.",
         central);
     sourceHint->setWordWrap(true);
     sourceHint->setObjectName("panelHint");
@@ -100,12 +101,13 @@ void MainWindow::setupUi() {
 
     sourceList_ = new QListWidget(central);
     sourceList_->setSelectionMode(QAbstractItemView::SingleSelection);
-    sourceList_->setMinimumWidth(340);
-    sourceList_->setMinimumHeight(420);
+    sourceList_->setMinimumWidth(284);
+    sourceList_->setMinimumHeight(120);
     leftPanel->addWidget(sourceList_, 1);
 
     auto *sourceButtonRow = new QHBoxLayout();
     refreshSourcesButton_ = new QPushButton("Refresh", central);
+    refreshSourcesButton_->setProperty("secondary", true);
     addRouteButton_ = new QPushButton("Add Route", central);
     addRouteButton_->setEnabled(false);
     sourceButtonRow->addWidget(refreshSourcesButton_);
@@ -137,7 +139,7 @@ void MainWindow::setupUi() {
     rightPanel->addWidget(routesHeader);
 
     auto *routesHint = new QLabel(
-        "Each route uses its own process capture, websocket signaling connection, and single-track WebRTC audio publisher.",
+        "Start a route and copy its link to share audio. To reuse a stopped route, select an app and click Replace Source.",
         central);
     routesHint->setWordWrap(true);
     routesHint->setObjectName("panelHint");
@@ -146,6 +148,7 @@ void MainWindow::setupUi() {
     auto *bulkRow = new QHBoxLayout();
     startAllButton_ = new QPushButton("Start All", central);
     stopAllButton_ = new QPushButton("Stop All", central);
+    stopAllButton_->setProperty("secondary", true);
     bulkRow->addWidget(startAllButton_);
     bulkRow->addWidget(stopAllButton_);
     bulkRow->addStretch();
@@ -167,9 +170,7 @@ void MainWindow::setupUi() {
 
     connect(refreshSourcesButton_, &QPushButton::clicked, this, &MainWindow::refreshSources);
     connect(addRouteButton_, &QPushButton::clicked, this, &MainWindow::addRouteFromSelection);
-    connect(sourceList_, &QListWidget::itemSelectionChanged, this, [this]() {
-        addRouteButton_->setEnabled(sourceList_->currentRow() >= 0);
-    });
+    connect(sourceList_, &QListWidget::currentRowChanged, this, &MainWindow::updateSelection);
     connect(sourceList_, &QListWidget::itemDoubleClicked, this, [this](QListWidgetItem *) {
         addRouteFromSelection();
     });
@@ -207,7 +208,10 @@ void MainWindow::applyTheme() {
         QWidget {
             background: #111418;
             color: #f1eee7;
-            font-size: 12px;
+            font-size: 13px;
+        }
+        QLabel {
+            background: transparent;
         }
         QMainWindow {
             background: #111418;
@@ -230,6 +234,12 @@ void MainWindow::applyTheme() {
             background: #2a1b1a;
             color: #ffe7e4;
         }
+        QLineEdit, QSpinBox {
+            padding: 4px 7px;
+        }
+        QLineEdit:focus, QSpinBox:focus {
+            border-color: #d97a2b;
+        }
         QListWidget::item {
             padding: 8px;
             border-radius: 6px;
@@ -246,12 +256,21 @@ void MainWindow::applyTheme() {
             padding: 8px 14px;
             font-weight: 700;
         }
+        QPushButton[secondary="true"]:enabled {
+            background: #303a46;
+            color: #e1e8ee;
+        }
         QPushButton:disabled {
-            background: #47515c;
-            color: #a8afb7;
+            background: #232931;
+            color: #84909d;
         }
         QPushButton:hover:!disabled {
             background: #ef8d3d;
+            color: #161616;
+        }
+        QPushButton[secondary="true"]:enabled:hover {
+            background: #414f5e;
+            color: #ffffff;
         }
         QGroupBox {
             margin-top: 8px;
@@ -274,9 +293,13 @@ void MainWindow::applyTheme() {
         }
         QLabel#routeStatus {
             padding: 6px 10px;
-            border-radius: 999px;
+            border-radius: 7px;
             background: #28313a;
             color: #d8e0ea;
+        }
+        QLabel#routeStatus[publishing="true"] {
+            background: #193f35;
+            color: #8cedc0;
         }
         QLabel#routeStatus[error="true"] {
             background: #512729;
@@ -290,7 +313,7 @@ void MainWindow::applyTheme() {
             min-height: 22px;
         }
         QProgressBar::chunk {
-            background: #d97a2b;
+            background: #226b57;
             border-radius: 7px;
         }
     )");
@@ -299,7 +322,7 @@ void MainWindow::applyTheme() {
 void MainWindow::refreshSources() {
     const int selectedRow = sourceList_->currentRow();
     const auto selected = selectedRow >= 0 ? sources_.at(selectedRow) : router::app::SourceInfo{};
-    sources_ = router::app::AudioRoutePublisher::listAudioSources();
+    sources_ = sourceProvider_();
     sourceList_->clear();
     for (const auto &source : sources_) {
         auto *item = new QListWidgetItem(sourceListText(source));
@@ -308,7 +331,7 @@ void MainWindow::refreshSources() {
             sourceList_->setCurrentItem(item);
         }
     }
-    addRouteButton_->setEnabled(sourceList_->currentRow() >= 0);
+    updateSelection();
 
     std::map<uint32_t, router::app::SourceInfo> sourceMap;
     for (const auto &source : sources_) {
@@ -328,6 +351,16 @@ void MainWindow::refreshSources() {
     updateRouteConflictIndicators();
 }
 
+void MainWindow::updateSelection() {
+    const int row = sourceList_->currentRow();
+    const bool available = row >= 0 && row < static_cast<int>(sources_.size());
+    addRouteButton_->setEnabled(available);
+    for (auto &route : routes_) {
+        route->widget->setReplacementAvailable(available && !route->publisher->isRunning() &&
+            !router::util::matchesAudioSource(route->source, sources_[row]));
+    }
+}
+
 void MainWindow::addRouteFromSelection() {
     const int row = sourceList_->currentRow();
     if (row < 0 || row >= static_cast<int>(sources_.size())) {
@@ -341,13 +374,30 @@ void MainWindow::addRouteFromSelection() {
     entry->widget->setSourceLabel(QString::fromStdString(router::app::AudioRoutePublisher::formatSourceLabel(entry->source)));
     entry->widget->setLabelText(sourcePrimaryLabel(entry->source));
     entry->widget->setStreamId(makeDefaultStreamId(entry->source));
+    attachRoute(std::move(entry));
+    updateSelection();
+    updateRouteConflictIndicators();
+    saveSettings();
+}
 
+void MainWindow::attachRoute(std::unique_ptr<RouteEntry> entry) {
     auto *entryPtr = entry.get();
     connect(entry->widget, &RouteWidget::startRequested, this, [this, entryPtr]() {
         startRoute(*entryPtr);
     });
     connect(entry->widget, &RouteWidget::stopRequested, this, [this, entryPtr]() {
         stopRoute(*entryPtr);
+    });
+    connect(entry->widget, &RouteWidget::replaceSourceRequested, this, [this, entryPtr]() {
+        const int row = sourceList_->currentRow();
+        if (entryPtr->publisher->isRunning() || row < 0 || row >= static_cast<int>(sources_.size())) {
+            return;
+        }
+        stopRoute(*entryPtr);
+        entryPtr->source = sources_[row];
+        entryPtr->widget->setSourceLabel(QString::fromStdString(router::util::formatSourceLabel(entryPtr->source)));
+        updateSelection();
+        saveSettings();
     });
     connect(entry->widget, &RouteWidget::removeRequested, this, [this, entryPtr]() {
         removeRoute(entryPtr);
@@ -359,12 +409,10 @@ void MainWindow::addRouteFromSelection() {
 
     routeLayout_->insertWidget(routeLayout_->count() - 1, entry->widget);
     routes_.push_back(std::move(entry));
-    updateRouteConflictIndicators();
-    saveSettings();
 }
 
 void MainWindow::startRoute(RouteEntry &route) {
-    if (route.publisher->isLive()) {
+    if (route.publisher->isRunning()) {
         return;
     }
     router::app::StartOptions options;
@@ -409,17 +457,13 @@ void MainWindow::startRoute(RouteEntry &route) {
     }
 
     route.widget->setStatusText("Starting...", false);
-    // VdoSignaling retains the previous room's salt across disconnects.
-    if (route.publisher->sourceProcessId() != 0) {
-        route.publisher = std::make_unique<router::app::AudioRoutePublisher>();
-    }
     route.livePublishKey = publishKey;
     const bool started = route.publisher->start(route.source, options);
     route.widget->setLive(started);
     route.widget->setStatusText(QString::fromStdString(route.publisher->status()),
                                 !route.publisher->lastError().empty() && !route.publisher->isLive());
     route.widget->setViewUrl(QString::fromStdString(route.publisher->shareLink()));
-    route.lastObservedError = QString::fromStdString(route.publisher->lastError());
+    route.lastObservedError.clear();
     saveSettings();
 }
 
@@ -429,6 +473,7 @@ void MainWindow::stopRoute(RouteEntry &route) {
     route.widget->setViewUrl(QString());
     route.widget->setStatusText("Stopped", false);
     route.lastObservedError.clear();
+    updateSelection();
     updateRouteConflictIndicators();
 }
 
@@ -453,20 +498,26 @@ void MainWindow::updateRoutes() {
         if (!route) {
             continue;
         }
-        route->widget->setLive(route->publisher->isLive());
+        route->widget->setLive(route->publisher->isRunning());
         const QString errorText = QString::fromStdString(route->publisher->lastError());
-        route->widget->setStatusText(QString::fromStdString(route->publisher->status()),
-                                     !errorText.isEmpty() && !route->publisher->isLive());
+        auto status = QString::fromStdString(route->publisher->status());
+        if (status == "Live") {
+            const int count = route->publisher->viewerCount();
+            status = count == 1 ? "Live - 1 viewer" : QString("Live - %1 viewers").arg(count);
+        }
+        route->widget->setStatusText(status, !errorText.isEmpty() && !route->publisher->isLive());
         route->widget->setViewUrl(QString::fromStdString(route->publisher->shareLink()));
         route->widget->setMeter(route->publisher->audioLevelRms(), route->publisher->audioPeak());
         if (!errorText.isEmpty() && errorText != route->lastObservedError &&
             router::util::isStreamIdInUseAlert(errorText.toStdString())) {
+            route->lastObservedError = errorText;
             QMessageBox::warning(this,
                                  "Stream ID In Use",
                                  QString("%1\n\nThe route was stopped to avoid conflicting publishes.").arg(errorText));
         }
         route->lastObservedError = errorText;
     }
+    updateSelection();
     updateRouteConflictIndicators();
 }
 
@@ -501,23 +552,7 @@ void MainWindow::loadSettings() {
         entry->widget->setPassword(settings.value("password").toString());
         entry->widget->setLabelText(settings.value("label", sourcePrimaryLabel(entry->source)).toString());
 
-        auto *entryPtr = entry.get();
-        connect(entry->widget, &RouteWidget::startRequested, this, [this, entryPtr]() {
-            startRoute(*entryPtr);
-        });
-        connect(entry->widget, &RouteWidget::stopRequested, this, [this, entryPtr]() {
-            stopRoute(*entryPtr);
-        });
-        connect(entry->widget, &RouteWidget::removeRequested, this, [this, entryPtr]() {
-            removeRoute(entryPtr);
-        });
-        connect(entry->widget, &RouteWidget::configurationChanged, this, [this]() {
-            updateRouteConflictIndicators();
-            saveSettings();
-        });
-
-        routeLayout_->insertWidget(routeLayout_->count() - 1, entry->widget);
-        routes_.push_back(std::move(entry));
+        attachRoute(std::move(entry));
     }
     settings.endArray();
     updateRouteConflictIndicators();
@@ -553,7 +588,7 @@ QString MainWindow::makeDefaultStreamId(const router::app::SourceInfo &source) c
 }
 
 QString MainWindow::routePublishKey(const RouteEntry &route) const {
-    if (route.publisher->isLive()) {
+    if (route.publisher->isRunning()) {
         return route.livePublishKey;
     }
     const std::string sanitized =

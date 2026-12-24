@@ -211,6 +211,19 @@ if(VDO_CABLE_BUILD_TESTS)
         TIMEOUT 30
     )
     if(WIN32)
+        add_executable(vdocable_stream_test tests/streaming_test.cpp tests/silent_capture.cpp)
+        add_executable(vdocable_wasapi_test EXCLUDE_FROM_ALL tests/streaming_test.cpp)
+        target_compile_definitions(vdocable_wasapi_test PRIVATE VDO_TEST_WASAPI)
+        foreach(test_target vdocable_stream_test vdocable_wasapi_test)
+            target_include_directories(${test_target} PRIVATE
+                ${libdatachannel_SOURCE_DIR}/deps/json/include ${opus_SOURCE_DIR}/include)
+            target_link_libraries(${test_target} PRIVATE vdocable_core datachannel-static opus)
+        endforeach()
+        add_test(NAME vdocable_stream_test COMMAND vdocable_stream_test)
+        set_tests_properties(vdocable_stream_test PROPERTIES
+            ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>"
+            TIMEOUT 60
+        )
         add_test(NAME vdocable_release_test COMMAND powershell -NoProfile -ExecutionPolicy Bypass
             -File "${CMAKE_CURRENT_SOURCE_DIR}/tests/release_test.ps1")
     endif()

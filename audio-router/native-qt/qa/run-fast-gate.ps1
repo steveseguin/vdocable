@@ -91,7 +91,7 @@ if (-not $SkipConfigure) {
 }
 
 Write-Step "Build"
-cmake --build $BuildDir --config $Configuration --target vdocable vdocable_logic_test vdocable_ui_test
+cmake --build $BuildDir --config $Configuration --target vdocable vdocable_logic_test vdocable_ui_test vdocable_stream_test
 if ($LASTEXITCODE -ne 0) {
     throw "Build failed."
 }

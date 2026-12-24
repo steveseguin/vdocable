@@ -1,36 +1,25 @@
 #include "router/app/audio_route_publisher.h"
 
 #include "router/util/router_text.h"
+#include "router/webrtc/audio_webrtc_client.h"
+#include "versus/audio/audio_format_converter.h"
+#include "versus/audio/opus_encoder.h"
+#include "versus/signaling/vdo_signaling.h"
 
+#include <windows.h>
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
-#include <cctype>
-#include <chrono>
 #include <cmath>
+#include <condition_variable>
+#include <deque>
+#include <functional>
 #include <map>
-#include <thread>
+#include <memory>
+#include <utility>
 
 namespace router::app {
-namespace {
-
-int64_t steadyNowMs() {
-    return std::chrono::duration_cast<std::chrono::milliseconds>(
-               std::chrono::steady_clock::now().time_since_epoch())
-        .count();
-}
-
-std::string toLowerCopy(std::string value) {
-    std::transform(value.begin(), value.end(), value.begin(), [](unsigned char ch) {
-        return static_cast<char>(std::tolower(ch));
-    });
-    return value;
-}
-}  // namespace
-
-AudioRoutePublisher::AudioRoutePublisher() {
-    setupCallbacks();
-}
+using namespace std::chrono_literals;
 
 AudioRoutePublisher::~AudioRoutePublisher() {
     stop();
@@ -79,592 +68,511 @@ std::string AudioRoutePublisher::formatSourceLabel(const SourceInfo &source) {
     return router::util::formatSourceLabel(source);
 }
 
+// The route worker owns signaling and all changes to the viewer list. Library
+// callbacks post values to a per-connection inbox and never call the publisher.
+// Retired sockets cannot affect the next connection or a restarted route.
+struct AudioRoutePublisher::Session {
+    using Clock = std::chrono::steady_clock;
+    using Client = router::webrtc::AudioWebRtcClient;
+    using ClientList = std::vector<std::shared_ptr<Client>>;
+    using Event = std::function<void(Session &)>;
+    using Candidate = versus::signaling::SignalCandidate;
+
+    struct Inbox {
+        std::mutex mutex;
+        std::condition_variable_any ready;
+        std::deque<Event> pending;
+        std::string collision;
+
+        void post(Event event) {
+            std::lock_guard lock(mutex);
+            if (pending.size() < 512) {
+                pending.push_back(std::move(event));
+                ready.notify_one();
+            }
+        }
+
+        void alert(const std::string &message) {
+            if (router::util::isStreamIdInUseAlert(message)) {
+                std::lock_guard lock(mutex);
+                collision = message;
+                ready.notify_one();
+            } else if (!message.empty()) {
+                post([message](Session &s) {
+                    s.showStatus(message);
+                    s.noticeUntil = Clock::now() + 4s;
+                });
+            }
+        }
+
+        std::string takeCollision() {
+            std::lock_guard lock(mutex);
+            return std::exchange(collision, {});
+        }
+    };
+
+    struct Peer {
+        std::string session;
+        std::shared_ptr<Client> client;
+        Clock::time_point deadline;
+        bool answered = false;
+        std::vector<Candidate> local;
+        std::vector<Candidate> remote;
+    };
+
+    AudioRoutePublisher &owner;
+    StartOptions options;
+    std::stop_token stop;
+    HANDLE process;
+    versus::audio::WindowAudioCaptureCore capture;
+    versus::audio::OpusEncoder encoder;
+    versus::audio::AudioResamplerState resampler;
+    int64_t frames = 0;
+    std::map<std::string, std::shared_ptr<Peer>> peers;
+    std::atomic<std::shared_ptr<const ClientList>> tracks;
+    std::shared_ptr<Inbox> inbox;
+    std::unique_ptr<versus::signaling::VdoSignaling> signaling;
+    std::string link;
+    std::string failure;
+    Clock::time_point noticeUntil{};
+    bool full = false;
+    uint64_t sessionNumber = 0;
+
+    Session(AudioRoutePublisher &publisher, StartOptions settings, std::stop_token token, HANDLE handle)
+        : owner(publisher), options(std::move(settings)), stop(token), process(handle) {}
+
+    ~Session() {
+        // Drain the capture callback before destroying the encoder or tracks.
+        capture.StopCapture();
+    }
+
+    void showStatus(const std::string &status) {
+        owner.setState(status, link);
+    }
+
+    bool cancelled() const {
+        return stop.stop_requested() || WaitForSingleObject(process, 0) != WAIT_TIMEOUT;
+    }
+
+    void updateTracks() {
+        auto next = std::make_shared<ClientList>();
+        for (const auto &[_, peer] : peers) {
+            if (peer->answered) {
+                next->push_back(peer->client);
+            }
+        }
+        tracks.store(std::move(next));
+        if (full && static_cast<int>(peers.size()) < options.maxViewers) {
+            full = false;
+            if (!link.empty()) {
+                showStatus("Live");
+            }
+        }
+    }
+
+    void expirePeers() {
+        const auto now = Clock::now();
+        if (!link.empty() && noticeUntil != Clock::time_point{} && now >= noticeUntil) {
+            noticeUntil = {};
+            showStatus(full ? "Live - viewer limit reached" : "Live");
+        }
+        const auto removed = std::erase_if(peers, [now](const auto &entry) {
+            const auto &peer = *entry.second;
+            return peer.client->disconnected() ||
+                   (now >= peer.deadline && !peer.client->hasActiveAudioTrack());
+        });
+        if (removed) {
+            updateTracks();
+        }
+        owner.viewerCount_.store(static_cast<int>(std::count_if(peers.begin(), peers.end(), [](const auto &entry) {
+            return entry.second->answered && entry.second->client->hasActiveAudioTrack();
+        })));
+    }
+
+    void remove(const std::string &uuid) {
+        if (peers.erase(uuid)) {
+            updateTracks();
+        }
+    }
+
+    void offer(const std::string &uuid, std::string session) {
+        if (uuid.empty()) {
+            return;
+        }
+        expirePeers();
+        // The protocol has no offer ID beyond UUID/session. Keep the
+        // outstanding transport so a delayed answer still reaches its owner.
+        const auto existing = peers.find(uuid);
+        if (existing != peers.end() && !existing->second->answered &&
+            (session.empty() || existing->second->session == session)) {
+            return;
+        }
+        if (!peers.contains(uuid) && options.maxViewers > 0 &&
+            static_cast<int>(peers.size()) >= options.maxViewers) {
+            full = true;
+            showStatus("Live - viewer limit reached");
+            return;
+        }
+
+        auto peer = std::make_shared<Peer>();
+        peer->session = session.empty() ? "session_" + std::to_string(++sessionNumber) : std::move(session);
+        peer->deadline = Clock::now() + options.answerTimeout;
+        std::weak_ptr<Peer> weak = peer;
+        std::weak_ptr<Inbox> destination = inbox;
+        peer->client = std::make_shared<Client>(options.iceServers,
+            [destination, weak, uuid](std::string candidate, std::string mid) {
+                if (auto queue = destination.lock()) {
+                    queue->post([weak, uuid, candidate = std::move(candidate), mid = std::move(mid)](Session &s) {
+                        auto current = weak.lock();
+                        if (!current || candidate.empty()) {
+                            return;
+                        }
+                        Candidate ice;
+                        ice.uuid = uuid;
+                        ice.session = current->session;
+                        ice.candidate = candidate;
+                        ice.mid = mid;
+                        ice.type = candidate.find(" typ relay") != std::string::npos ? "relay" : "local";
+                        if (current->answered) {
+                            s.signaling->sendCandidate(ice);
+                        } else {
+                            current->local.push_back(std::move(ice));
+                        }
+                    });
+                }
+            });
+
+        versus::signaling::SignalOffer description;
+        description.uuid = uuid;
+        description.session = peer->session;
+        description.streamId = options.streamId;
+        description.sdp = peer->client->createOffer();
+        if (!description.sdp.empty() && signaling->sendOffer(description)) {
+            // A new session for this viewer supersedes its old transport.
+            peers[uuid] = std::move(peer);
+            updateTracks();
+        }
+    }
+
+    void addRemote(Peer &peer, const Candidate &candidate) {
+        try {
+            peer.client->addRemoteCandidate(candidate.candidate, candidate.mid);
+        } catch (const std::exception &) {
+            spdlog::warn("[AudioRoute] Invalid remote ICE candidate");
+        }
+    }
+
+    void answer(const versus::signaling::SignalAnswer &answer) {
+        auto it = peers.find(answer.uuid);
+        if (it == peers.end() || it->second->answered || it->second->session != answer.session) {
+            return;
+        }
+        auto &peer = *it->second;
+        try {
+            peer.client->setAnswer(answer.sdp);
+        } catch (const std::exception &) {
+            remove(answer.uuid);
+            spdlog::warn("[AudioRoute] Rejected invalid answer");
+            return;
+        }
+        peer.answered = true;
+        peer.deadline = Clock::now() + 30s;
+        for (const auto &candidate : peer.remote) {
+            addRemote(peer, candidate);
+        }
+        for (const auto &candidate : peer.local) {
+            signaling->sendCandidate(candidate);
+        }
+        peer.local.clear();
+        peer.remote.clear();
+        updateTracks();
+    }
+
+    void receiveCandidate(const Candidate &candidate) {
+        auto it = peers.find(candidate.uuid);
+        if (it == peers.end() || it->second->session != candidate.session) {
+            return;
+        }
+        auto &peer = *it->second;
+        if (peer.answered) {
+            addRemote(peer, candidate);
+        } else if (peer.remote.size() < 64) {
+            peer.remote.push_back(candidate);
+        }
+    }
+
+    void setupSignaling() {
+        signaling = std::make_unique<versus::signaling::VdoSignaling>();
+        inbox = std::make_shared<Inbox>();
+        signaling->onAlert([q = inbox](const auto &message) { q->alert(message); });
+        signaling->onOfferRequest([q = inbox](const auto &uuid, const auto &session, const auto &) {
+            q->post([uuid, session](Session &s) { s.offer(uuid, session); });
+        });
+        signaling->onPeerCleanup([q = inbox](const auto &uuid, const auto &) {
+            q->post([uuid](Session &s) { s.remove(uuid); });
+        });
+        signaling->onIceRestartRequest([q = inbox](const auto &uuid, const auto &, const auto &) {
+            q->post([uuid](Session &s) {
+                const auto it = s.peers.find(uuid);
+                if (it != s.peers.end()) {
+                    s.offer(uuid, it->second->session);
+                }
+            });
+        });
+        signaling->onAnswer([q = inbox](const auto &answer) {
+            q->post([answer](Session &s) { s.answer(answer); });
+        });
+        signaling->onCandidate([q = inbox](const auto &candidate) {
+            q->post([candidate](Session &s) { s.receiveCandidate(candidate); });
+        });
+    }
+
+    bool connectAndPublish() {
+        setupSignaling();
+        signaling->setPassword(options.password);
+        if (router::util::isEncryptionDisabled(options.password)) {
+            signaling->disableEncryption();
+        }
+        if (!signaling->connect(options.server, [this]() { return cancelled(); })) {
+            failure = "Failed to connect to signaling server.";
+            return false;
+        }
+        if (!options.room.empty()) {
+            versus::signaling::RoomConfig room;
+            room.room = options.room;
+            room.password = options.password;
+            room.streamId = options.streamId;
+            room.label = options.label;
+            room.salt = options.salt;
+            if (!signaling->joinRoom(room)) {
+                failure = "Failed to join room.";
+                return false;
+            }
+        }
+        if (!signaling->publish(options.streamId, options.label)) {
+            failure = "Failed to publish stream.";
+            return false;
+        }
+        options.streamId = signaling->getStreamId();
+        link = signaling->getViewUrl();
+        failure.clear();
+        return true;
+    }
+
+    void dispatch() {
+        std::deque<Event> events;
+        {
+            std::unique_lock lock(inbox->mutex);
+            inbox->ready.wait_for(lock, stop, 100ms, [this] {
+                return !inbox->pending.empty() || !inbox->collision.empty();
+            });
+            events.swap(inbox->pending);
+        }
+        expirePeers();
+        for (auto &event : events) {
+            if (cancelled() || !signaling->isConnected()) {
+                break;
+            }
+            try {
+                event(*this);
+            } catch (const std::exception &e) {
+                spdlog::warn("[AudioRoute] Viewer negotiation failed: {}", e.what());
+            }
+        }
+    }
+
+    void publish() {
+        int attempt = 0;
+        bool published = false;
+        while (!cancelled() && capture.IsCapturing()) {
+            const bool connected = connectAndPublish();
+            const auto connectedAt = Clock::now();
+            if (connected) {
+                published = true;
+                while (!cancelled() && capture.IsCapturing() && signaling->isConnected()) {
+                    failure = inbox->takeCollision();
+                    if (!failure.empty()) {
+                        return;
+                    }
+                    if (!owner.isLive()) {
+                        showStatus("Live");
+                    }
+                    dispatch();
+                }
+            }
+
+            // Retire the socket and drain its callbacks before deciding whether
+            // a drop during publish was a collision or a retryable disconnect.
+            signaling.reset();
+            if (const auto collision = inbox->takeCollision(); !collision.empty()) {
+                failure = collision;
+                return;
+            }
+            if (cancelled() || !published || !capture.IsCapturing()) {
+                return;
+            }
+            if (connected && Clock::now() - connectedAt > 15s) {
+                attempt = 0;
+            }
+            link.clear();
+            failure.clear();
+            noticeUntil = {};
+            showStatus("Reconnecting to signaling...");
+            std::erase_if(peers, [](const auto &entry) { return !entry.second->answered; });
+            updateTracks();
+            const auto retryAt = Clock::now() + std::chrono::milliseconds(router::util::reconnectDelayMs(++attempt));
+            while (!cancelled() && capture.IsCapturing() && Clock::now() < retryAt) {
+                expirePeers();
+                std::this_thread::sleep_for(50ms);
+            }
+        }
+    }
+
+    void audio(versus::audio::StreamChunk &&chunk) {
+        float peak = 0.0f;
+        double squares = 0.0;
+        for (float sample : chunk.samples) {
+            peak = std::max(peak, std::abs(sample));
+            squares += static_cast<double>(sample) * sample;
+        }
+        const float rms = chunk.samples.empty() ? 0.0f : static_cast<float>(std::sqrt(squares / chunk.samples.size()));
+        owner.audioLevelRms_.store(std::clamp(owner.audioLevelRms_.load() * 0.75f + rms * 0.25f, 0.0f, 1.0f));
+        owner.audioPeak_.store(std::clamp(std::max(peak, owner.audioPeak_.load() * 0.90f), 0.0f, 1.0f));
+
+        const auto current = tracks.load();
+        if (!current || std::none_of(current->begin(), current->end(),
+                                     [](const auto &client) { return client->hasActiveAudioTrack(); })) {
+            return;
+        }
+
+        auto samples = versus::audio::normalizeAudioForOpus(chunk, &resampler);
+        const auto pts = frames * 10000000LL / 48000;
+        frames += static_cast<int64_t>(samples.size() / 2);
+        encoder.encode(samples, 48000, 2, pts);
+    }
+
+    std::string run(uint32_t processId) {
+        versus::audio::AudioEncoderConfig format;
+        format.sampleRate = 48000;
+        format.channels = 2;
+        format.bitrate = 192;
+        if (!encoder.initialize(format)) {
+            return "Failed to initialize Opus encoder.";
+        }
+        encoder.setPacketCallback([this](const auto &packet) {
+            // Keep each client alive through send(), even if the worker removes
+            // that viewer or replaces the session while this packet is in flight.
+            const auto current = tracks.load();
+            for (const auto &client : *current) {
+                client->sendAudio(packet.data, packet.pts);
+            }
+        });
+
+        const auto result = capture.StartStreamCapture(processId, [this](auto &&chunk) {
+            audio(std::move(chunk));
+        });
+        if (!result.success) {
+            return result.error.empty() ? "Failed to start process audio capture." : result.error;
+        }
+        owner.setState("Connecting to signaling...");
+        publish();
+        if (cancelled()) {
+            return "Audio source ended. Select the new source and use Replace Source.";
+        }
+        if (!capture.IsCapturing() && !router::util::isStreamIdInUseAlert(failure)) {
+            return "Audio capture stopped.";
+        }
+        return failure.empty() ? "Audio capture stopped." : failure;
+    }
+};
+
 bool AudioRoutePublisher::start(const SourceInfo &source, const StartOptions &options) {
     stop();
-
-    source_ = source;
-    startOptions_ = options;
-    streamId_.clear();
-    stopRequested_.store(false, std::memory_order_relaxed);
-    captureReady_.store(false, std::memory_order_relaxed);
-    reconnecting_.store(false, std::memory_order_relaxed);
-    duplicateStreamId_.store(false, std::memory_order_relaxed);
-    audioPts100ns_.store(0, std::memory_order_relaxed);
-    audioLevelRms_.store(0.0f, std::memory_order_relaxed);
-    audioPeak_.store(0.0f, std::memory_order_relaxed);
-    setShareLink("");
-    {
-        std::lock_guard<std::mutex> lock(stateMutex_);
-        lastError_.clear();
-    }
-
-    setStatus("Starting capture...");
-    // Windows can assign a saved PID to a different application between refreshes.
+    // Hold the process handle across validation and capture. A reused PID
+    // must never switch the selected app underneath a running route.
+    std::unique_ptr<void, decltype(&CloseHandle)> process(OpenProcess(SYNCHRONIZE, FALSE, source.processId), CloseHandle);
     const auto sources = listAudioSources();
-    if (std::none_of(sources.begin(), sources.end(), [this](const SourceInfo &current) {
-            return router::util::matchesAudioSource(source_, current);
+    if (!process || std::none_of(sources.begin(), sources.end(), [&source](const SourceInfo &current) {
+            return router::util::matchesAudioSource(source, current);
         })) {
-        setError("Audio source unavailable. Refresh and add the application again.");
+        setState("Audio source unavailable. Select the app and use Replace Source.", {}, true);
         return false;
     }
-    const auto captureResult = audioCapture_.StartStreamCapture(source_.processId, [this](versus::audio::StreamChunk &&chunk) {
-        handleAudioChunk(std::move(chunk));
+
+    setState("Starting capture...");
+    running_.store(true);
+    worker_ = std::jthread([this, source, options, process = std::move(process)](std::stop_token stop) {
+        std::string error;
+        try {
+            Session session(*this, options, stop, process.get());
+            if (session.options.label.empty()) {
+                session.options.label = router::util::preferredDisplayName(source);
+            }
+            error = session.run(source.processId);
+        } catch (const std::exception &e) {
+            spdlog::warn("[AudioRoute] Could not start or maintain route: {}", e.what());
+            error = "Route failed. Check the source and signaling server.";
+        }
+        audioLevelRms_.store(0.0f);
+        audioPeak_.store(0.0f);
+        viewerCount_.store(0);
+        if (!stop.stop_requested()) {
+            setState(error, {}, true);
+        }
+        running_.store(false);
     });
-    if (!captureResult.success) {
-        setError(captureResult.error.empty() ? "Failed to start process audio capture." : captureResult.error);
-        teardownCapture();
-        return false;
-    }
-
-    versus::audio::AudioEncoderConfig audioConfig;
-    audioConfig.sampleRate = static_cast<int>(captureResult.sampleRate);
-    audioConfig.channels = static_cast<int>(captureResult.channels);
-    audioConfig.bitrate = 192;
-    if (!opusEncoder_.initialize(audioConfig)) {
-        setError("Failed to initialize Opus encoder.");
-        teardownCapture();
-        return false;
-    }
-    captureReady_.store(true, std::memory_order_relaxed);
-
-    setupSignalingCallbacks();
-    setStatus("Connecting to signaling...");
-    if (!connectAndPublish()) {
-        teardownCapture();
-        return false;
-    }
-
-    live_.store(true, std::memory_order_relaxed);
-    setStatus("Live");
     return true;
 }
 
 void AudioRoutePublisher::stop() {
-    stopRequested_.store(true, std::memory_order_relaxed);
-    live_.store(false, std::memory_order_relaxed);
-    captureReady_.store(false, std::memory_order_relaxed);
-    reconnecting_.store(false, std::memory_order_relaxed);
-    duplicateStreamId_.store(false, std::memory_order_relaxed);
-    stopSignalingRecoveryThread();
-
-    disconnectSignaling();
-
-    clearPeerSessions();
-    teardownCapture();
-    audioLevelRms_.store(0.0f, std::memory_order_relaxed);
-    audioPeak_.store(0.0f, std::memory_order_relaxed);
-    setShareLink("");
-    setStatus("Stopped");
-    {
-        std::lock_guard<std::mutex> lock(stateMutex_);
-        lastError_.clear();
+    if (worker_.joinable()) {
+        worker_.request_stop();
+        worker_.join();
     }
+    setState("Stopped");
+}
+
+bool AudioRoutePublisher::isRunning() const {
+    return running_.load();
 }
 
 bool AudioRoutePublisher::isLive() const {
-    return live_.load(std::memory_order_relaxed);
+    std::lock_guard lock(stateMutex_);
+    return !shareLink_.empty();
+}
+
+int AudioRoutePublisher::viewerCount() const {
+    return viewerCount_.load();
 }
 
 float AudioRoutePublisher::audioLevelRms() const {
-    return audioLevelRms_.load(std::memory_order_relaxed);
+    return audioLevelRms_.load();
 }
 
 float AudioRoutePublisher::audioPeak() const {
-    return audioPeak_.load(std::memory_order_relaxed);
+    return audioPeak_.load();
 }
 
 std::string AudioRoutePublisher::status() const {
-    std::lock_guard<std::mutex> lock(stateMutex_);
+    std::lock_guard lock(stateMutex_);
     return status_;
 }
 
 std::string AudioRoutePublisher::shareLink() const {
-    std::lock_guard<std::mutex> lock(stateMutex_);
+    std::lock_guard lock(stateMutex_);
     return shareLink_;
 }
 
 std::string AudioRoutePublisher::lastError() const {
-    std::lock_guard<std::mutex> lock(stateMutex_);
+    std::lock_guard lock(stateMutex_);
     return lastError_;
 }
 
-uint32_t AudioRoutePublisher::sourceProcessId() const {
-    return source_.processId;
-}
-
-void AudioRoutePublisher::setupCallbacks() {
-    opusEncoder_.setPacketCallback([this](const versus::audio::EncodedAudioPacket &packet) {
-        router::webrtc::EncodedAudioPacket out;
-        out.data = packet.data;
-        out.pts = packet.pts;
-        out.sampleRate = static_cast<uint32_t>(packet.sampleRate);
-        out.channels = static_cast<uint16_t>(packet.channels);
-        sendAudioPacketToPeers(out);
-    });
-}
-
-void AudioRoutePublisher::setupSignalingCallbacks() {
-    signaling_.onDisconnected([this]() {
-        if (stopRequested_.load(std::memory_order_relaxed) || duplicateStreamId_.load(std::memory_order_relaxed)) {
-            return;
-        }
-        startSignalingRecovery();
-    });
-
-    signaling_.onError([this](const std::string &error) {
-        if (stopRequested_.load(std::memory_order_relaxed) || duplicateStreamId_.load(std::memory_order_relaxed)) {
-            return;
-        }
-        if (signaling_.isConnected()) {
-            spdlog::warn("[AudioRoute] Ignoring non-fatal signaling error while websocket remains connected: {}",
-                         error.empty() ? "(empty)" : error);
-            return;
-        }
-        startSignalingRecovery();
-    });
-
-    signaling_.onAlert([this](const std::string &message) {
-        if (router::util::isStreamIdInUseAlert(message)) {
-            handleStreamIdCollision(message);
-            return;
-        }
-        if (!message.empty()) {
-            setStatus(message);
-        }
-    });
-
-    signaling_.onOfferRequest([this](const std::string &uuid, const std::string &session, const std::string &streamId) {
-        const std::string resolvedSession = session.empty()
-            ? ("session_" + std::to_string(steadyNowMs()))
-            : session;
-        const std::string resolvedStreamId = streamId_.empty() ? streamId : streamId_;
-        const std::string key = makePeerKey(uuid, resolvedSession);
-
-        if (startOptions_.maxViewers > 0) {
-            std::lock_guard<std::mutex> lock(peerSessionsMutex_);
-            if (peerSessions_.find(key) == peerSessions_.end() &&
-                static_cast<int>(peerSessions_.size()) >= startOptions_.maxViewers) {
-                spdlog::warn("[AudioRoute] Viewer limit reached for {}", streamId_);
-                return;
-            }
-        }
-
-        std::shared_ptr<PeerSession> replacedPeer;
-        {
-            std::lock_guard<std::mutex> lock(peerSessionsMutex_);
-            const auto existing = peerSessions_.find(key);
-            if (existing != peerSessions_.end()) {
-                replacedPeer = existing->second;
-                peerSessions_.erase(existing);
-            }
-        }
-        if (replacedPeer && replacedPeer->client) {
-            replacedPeer->client->shutdown();
-        }
-
-        auto peer = std::make_shared<PeerSession>();
-        peer->uuid = uuid;
-        peer->session = resolvedSession;
-        peer->streamId = resolvedStreamId;
-        peer->client = std::make_unique<router::webrtc::AudioWebRtcClient>();
-
-        router::webrtc::PeerConfig config;
-        config.iceServers = {"stun:stun.l.google.com:19302"};
-        if (!peer->client->initialize(config)) {
-            spdlog::error("[AudioRoute] Failed to initialize peer session");
-            return;
-        }
-
-        std::weak_ptr<PeerSession> weakPeer = peer;
-        peer->client->setStateCallback([this, weakPeer](router::webrtc::ConnectionState state) {
-            auto peerPtr = weakPeer.lock();
-            if (!peerPtr) {
-                return;
-            }
-            if (state == router::webrtc::ConnectionState::Connected) {
-                setStatus("Live");
-                return;
-            }
-            if (state == router::webrtc::ConnectionState::Disconnected ||
-                state == router::webrtc::ConnectionState::Failed) {
-                removePeerSession(peerPtr->uuid, peerPtr->session);
-            }
-        });
-
-        peer->client->setIceCandidateCallback([this, weakPeer](const std::string &candidate,
-                                                               const std::string &mid,
-                                                               int mlineIndex) {
-            auto peerPtr = weakPeer.lock();
-            if (!peerPtr || candidate.empty()) {
-                return;
-            }
-
-            const std::string lowerCandidate = toLowerCopy(candidate);
-            const bool relayCandidate = lowerCandidate.find(" typ relay") != std::string::npos;
-
-            bool shouldSend = false;
-            std::string sessionLocal;
-            std::string uuidLocal;
-            std::string typeLocal;
-            {
-                std::lock_guard<std::mutex> lock(peerSessionsMutex_);
-                const auto it = peerSessions_.find(makePeerKey(peerPtr->uuid, peerPtr->session));
-                if (it == peerSessions_.end() || !it->second) {
-                    return;
-                }
-
-                auto &peerState = it->second;
-                if (!peerState->answerReceived) {
-                    peerState->pendingCandidates.push_back({candidate, mid, mlineIndex});
-                    if (relayCandidate) {
-                        peerState->candidateType = "relay";
-                    }
-                    return;
-                }
-
-                shouldSend = true;
-                sessionLocal = peerState->session;
-                uuidLocal = peerState->uuid;
-                if (relayCandidate) {
-                    peerState->candidateType = "relay";
-                }
-                typeLocal = peerState->candidateType;
-            }
-
-            if (!shouldSend) {
-                return;
-            }
-
-            versus::signaling::SignalCandidate signalCandidate;
-            signalCandidate.uuid = uuidLocal;
-            signalCandidate.candidate = candidate;
-            signalCandidate.mid = mid;
-            signalCandidate.mlineIndex = mlineIndex;
-            signalCandidate.session = sessionLocal;
-            signalCandidate.type = typeLocal;
-            std::lock_guard<std::mutex> lock(signalingMutex_);
-            signaling_.sendCandidate(signalCandidate);
-        });
-
-        {
-            std::lock_guard<std::mutex> lock(peerSessionsMutex_);
-            peerSessions_[key] = peer;
-        }
-
-        const auto offerSdp = peer->client->createOffer();
-        if (offerSdp.empty()) {
-            removePeerSession(uuid, resolvedSession);
-            return;
-        }
-
-        versus::signaling::SignalOffer offer;
-        offer.uuid = uuid;
-        offer.session = resolvedSession;
-        offer.streamId = resolvedStreamId;
-        offer.sdp = offerSdp;
-        std::lock_guard<std::mutex> lock(signalingMutex_);
-        signaling_.sendOffer(offer);
-    });
-
-    signaling_.onOffer([](const versus::signaling::SignalOffer &) {
-    });
-
-    signaling_.onAnswer([this](const versus::signaling::SignalAnswer &answer) {
-        std::shared_ptr<PeerSession> peer;
-        std::vector<PendingCandidate> buffered;
-        std::string candidateType = "local";
-        {
-            std::lock_guard<std::mutex> lock(peerSessionsMutex_);
-            const auto it = peerSessions_.find(makePeerKey(answer.uuid, answer.session));
-            if (it == peerSessions_.end()) {
-                return;
-            }
-            peer = it->second;
-            peer->answerReceived = true;
-            buffered = peer->pendingCandidates;
-            peer->pendingCandidates.clear();
-            candidateType = peer->candidateType;
-        }
-
-        peer->client->setRemoteDescription(answer.sdp, "answer");
-        for (const auto &pending : buffered) {
-            versus::signaling::SignalCandidate cand;
-            cand.uuid = peer->uuid;
-            cand.candidate = pending.candidate;
-            cand.mid = pending.mid;
-            cand.mlineIndex = pending.mlineIndex;
-            cand.session = peer->session;
-            cand.type = candidateType;
-            std::lock_guard<std::mutex> lock(signalingMutex_);
-            signaling_.sendCandidate(cand);
-        }
-    });
-
-    signaling_.onCandidate([this](const versus::signaling::SignalCandidate &cand) {
-        std::shared_ptr<PeerSession> peer;
-        {
-            std::lock_guard<std::mutex> lock(peerSessionsMutex_);
-            const auto it = peerSessions_.find(makePeerKey(cand.uuid, cand.session));
-            if (it == peerSessions_.end()) {
-                return;
-            }
-            peer = it->second;
-        }
-        if (!peer || !peer->client) {
-            return;
-        }
-        peer->client->addRemoteCandidate(cand.candidate, cand.mid, cand.mlineIndex);
-    });
-}
-
-void AudioRoutePublisher::handleAudioChunk(versus::audio::StreamChunk &&chunk) {
-    float peak = 0.0f;
-    double sumSquares = 0.0;
-    for (float sample : chunk.samples) {
-        const float absSample = std::abs(sample);
-        peak = std::max(peak, absSample);
-        sumSquares += static_cast<double>(sample) * static_cast<double>(sample);
-    }
-
-    const float rms = chunk.samples.empty()
-        ? 0.0f
-        : static_cast<float>(std::sqrt(sumSquares / static_cast<double>(chunk.samples.size())));
-    const float prevRms = audioLevelRms_.load(std::memory_order_relaxed);
-    audioLevelRms_.store(std::clamp((prevRms * 0.75f) + (rms * 0.25f), 0.0f, 1.0f), std::memory_order_relaxed);
-
-    const float prevPeak = audioPeak_.load(std::memory_order_relaxed);
-    audioPeak_.store(std::clamp(std::max(peak, prevPeak * 0.90f), 0.0f, 1.0f), std::memory_order_relaxed);
-
-    if (!captureReady_.load(std::memory_order_relaxed) || !live_.load(std::memory_order_relaxed)) {
-        return;
-    }
-    if (!hasAnyActiveAudioTrack()) {
-        return;
-    }
-
-    const uint32_t channels = std::max<uint32_t>(1, chunk.channels);
-    const uint32_t sampleRate = std::max<uint32_t>(1, chunk.sampleRate);
-    const size_t frames = chunk.samples.size() / channels;
-    const int64_t chunkDuration100ns =
-        static_cast<int64_t>(frames) * 10000000LL / static_cast<int64_t>(sampleRate);
-    const int64_t pts = audioPts100ns_.fetch_add(chunkDuration100ns, std::memory_order_relaxed);
-    opusEncoder_.encode(chunk.samples, static_cast<int>(sampleRate), static_cast<int>(channels), pts);
-}
-
-bool AudioRoutePublisher::hasAnyActiveAudioTrack() const {
-    std::lock_guard<std::mutex> lock(peerSessionsMutex_);
-    for (const auto &entry : peerSessions_) {
-        if (entry.second && entry.second->client && entry.second->client->hasActiveAudioTrack()) {
-            return true;
-        }
-    }
-    return false;
-}
-
-void AudioRoutePublisher::sendAudioPacketToPeers(const router::webrtc::EncodedAudioPacket &packet) {
-    std::vector<std::shared_ptr<PeerSession>> peers;
-    {
-        std::lock_guard<std::mutex> lock(peerSessionsMutex_);
-        peers.reserve(peerSessions_.size());
-        for (const auto &entry : peerSessions_) {
-            if (entry.second && entry.second->client && entry.second->client->hasActiveAudioTrack()) {
-                peers.push_back(entry.second);
-            }
-        }
-    }
-
-    for (const auto &peer : peers) {
-        if (peer && peer->client) {
-            peer->client->sendAudio(packet);
-        }
-    }
-}
-
-std::string AudioRoutePublisher::makePeerKey(const std::string &uuid, const std::string &session) const {
-    return uuid + "|" + session;
-}
-
-void AudioRoutePublisher::removePeerSession(const std::string &uuid, const std::string &session) {
-    std::shared_ptr<PeerSession> peer;
-    {
-        std::lock_guard<std::mutex> lock(peerSessionsMutex_);
-        const auto it = peerSessions_.find(makePeerKey(uuid, session));
-        if (it == peerSessions_.end()) {
-            return;
-        }
-        peer = it->second;
-        peerSessions_.erase(it);
-    }
-
-    if (peer && peer->client) {
-        peer->client->shutdown();
-    }
-}
-
-void AudioRoutePublisher::clearPeerSessions() {
-    std::vector<std::shared_ptr<PeerSession>> peers;
-    {
-        std::lock_guard<std::mutex> lock(peerSessionsMutex_);
-        for (auto &entry : peerSessions_) {
-            if (entry.second) {
-                peers.push_back(entry.second);
-            }
-        }
-        peerSessions_.clear();
-    }
-
-    for (const auto &peer : peers) {
-        if (peer && peer->client) {
-            peer->client->shutdown();
-        }
-    }
-}
-
-void AudioRoutePublisher::setStatus(const std::string &value) {
-    std::lock_guard<std::mutex> lock(stateMutex_);
-    status_ = value;
-}
-
-void AudioRoutePublisher::setError(const std::string &value) {
-    std::lock_guard<std::mutex> lock(stateMutex_);
-    status_ = value;
-    lastError_ = value;
-}
-
-void AudioRoutePublisher::setShareLink(const std::string &value) {
-    std::lock_guard<std::mutex> lock(stateMutex_);
-    shareLink_ = value;
-}
-
-void AudioRoutePublisher::disconnectSignaling() {
-    std::lock_guard<std::mutex> lock(signalingMutex_);
-    signaling_.disconnect();
-}
-
-bool AudioRoutePublisher::connectAndPublish() {
-    const std::string label = startOptions_.label.empty()
-        ? router::util::preferredDisplayName(source_)
-        : startOptions_.label;
-    const std::string publishStreamId = streamId_.empty() ? startOptions_.streamId : streamId_;
-
-    std::lock_guard<std::mutex> lock(signalingMutex_);
-    if (!signaling_.connect(startOptions_.server)) {
-        setError("Failed to connect to signaling server.");
-        return false;
-    }
-
-    signaling_.setPassword(startOptions_.password);
-    if (router::util::isEncryptionDisabled(startOptions_.password)) {
-        signaling_.disableEncryption();
-    }
-
-    if (!startOptions_.room.empty()) {
-        versus::signaling::RoomConfig roomConfig;
-        roomConfig.room = startOptions_.room;
-        roomConfig.password = startOptions_.password;
-        roomConfig.streamId = publishStreamId;
-        roomConfig.label = label;
-        roomConfig.salt = startOptions_.salt;
-        if (!signaling_.joinRoom(roomConfig)) {
-            signaling_.disconnect();
-            setError("Failed to join room.");
-            return false;
-        }
-    }
-
-    if (!signaling_.publish(publishStreamId, label)) {
-        signaling_.disconnect();
-        setError("Failed to publish stream.");
-        return false;
-    }
-
-    streamId_ = signaling_.getStreamId();
-    setShareLink(signaling_.getViewUrl());
-    {
-        std::lock_guard<std::mutex> lock(stateMutex_);
-        lastError_.clear();
-    }
-    return true;
-}
-
-void AudioRoutePublisher::handleStreamIdCollision(const std::string &message) {
-    duplicateStreamId_.store(true, std::memory_order_relaxed);
-    reconnecting_.store(false, std::memory_order_relaxed);
-    live_.store(false, std::memory_order_relaxed);
-    stopSignalingRecoveryThread();
-    disconnectSignaling();
-    clearPeerSessions();
-    teardownCapture();
-    setShareLink("");
-    setError(message.empty() ? "Stream ID is already in use." : message);
-}
-
-void AudioRoutePublisher::startSignalingRecovery() {
-    if (!live_.load(std::memory_order_relaxed) || reconnecting_.exchange(true) ||
-        stopRequested_.load(std::memory_order_relaxed) || duplicateStreamId_.load(std::memory_order_relaxed)) {
-        return;
-    }
-
-    setStatus("Reconnecting to signaling...");
-    stopSignalingRecoveryThread();
-    signalingRecoveryThread_ = std::thread([this]() {
-        int attempt = 0;
-        while (true) {
-            if (!live_.load(std::memory_order_relaxed) || stopRequested_.load(std::memory_order_relaxed) ||
-                duplicateStreamId_.load(std::memory_order_relaxed)) {
-                reconnecting_.store(false, std::memory_order_relaxed);
-                return;
-            }
-
-            ++attempt;
-            spdlog::warn("[AudioRoute] Signaling recovery attempt {} for route {}", attempt, streamId_);
-            disconnectSignaling();
-
-            if (connectAndPublish()) {
-                setStatus("Live");
-                reconnecting_.store(false, std::memory_order_relaxed);
-                return;
-            }
-
-            if (duplicateStreamId_.load(std::memory_order_relaxed)) {
-                reconnecting_.store(false, std::memory_order_relaxed);
-                return;
-            }
-
-            if (attempt == 5 || (attempt % 10) == 0) {
-                setStatus("Still reconnecting to signaling...");
-            } else {
-                setStatus("Reconnecting to signaling...");
-            }
-
-            const int delayMs = router::util::reconnectDelayMs(attempt);
-            for (int elapsed = 0; elapsed < delayMs; elapsed += 100) {
-                if (!live_.load(std::memory_order_relaxed) || stopRequested_.load(std::memory_order_relaxed) ||
-                    duplicateStreamId_.load(std::memory_order_relaxed)) {
-                    reconnecting_.store(false, std::memory_order_relaxed);
-                    return;
-                }
-                std::this_thread::sleep_for(std::chrono::milliseconds(100));
-            }
-        }
-    });
-}
-
-void AudioRoutePublisher::stopSignalingRecoveryThread() {
-    if (!signalingRecoveryThread_.joinable()) {
-        return;
-    }
-    if (signalingRecoveryThread_.get_id() == std::this_thread::get_id()) {
-        signalingRecoveryThread_.detach();
-        return;
-    }
-    signalingRecoveryThread_.join();
-}
-
-void AudioRoutePublisher::teardownCapture() {
-    captureReady_.store(false, std::memory_order_relaxed);
-    audioCapture_.StopCapture();
-    opusEncoder_.shutdown();
+void AudioRoutePublisher::setState(std::string status, std::string link, bool error) {
+    std::lock_guard lock(stateMutex_);
+    status_ = std::move(status);
+    shareLink_ = std::move(link);
+    lastError_ = error ? status_ : std::string{};
 }
 
 }  // namespace router::app

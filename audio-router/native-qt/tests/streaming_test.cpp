@@ -1,0 +1,381 @@
+#include "router/app/audio_route_publisher.h"
+
+#include <rtc/rtc.hpp>
+#include <rtc/rtp.hpp>
+#include <nlohmann/json.hpp>
+#include <opus.h>
+#include <windows.h>
+#include <mmsystem.h>
+
+#include <QCoreApplication>
+#include <QProcess>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <deque>
+#include <iostream>
+#include <memory>
+#include <mutex>
+#include <stdexcept>
+#include <thread>
+
+#ifndef VDO_TEST_WASAPI
+namespace versus::audio {
+void failTestCapture();
+}
+#endif
+
+namespace {
+using namespace std::chrono_literals;
+using json = nlohmann::json;
+using router::app::AudioRoutePublisher;
+
+void check(bool condition, const std::string &message) {
+    if (!condition) {
+        throw std::runtime_error(message);
+    }
+}
+
+template<typename F>
+void waitFor(F condition, const std::string &message, std::chrono::milliseconds timeout = 6s) {
+    const auto end = std::chrono::steady_clock::now() + timeout;
+    while (!condition()) {
+        check(std::chrono::steady_clock::now() < end, message);
+        std::this_thread::sleep_for(10ms);
+    }
+}
+
+// The hardware run captures only these child processes, never desktop audio.
+int silentSource() {
+    WAVEFORMATEX format{WAVE_FORMAT_PCM, 2, 48000, 192000, 4, 16, 0};
+    HWAVEOUT device = nullptr;
+    check(waveOutOpen(&device, WAVE_MAPPER, &format, 0, 0, CALLBACK_NULL) == MMSYSERR_NOERROR,
+          "could not open Windows output device");
+    char silence[19200]{};
+    WAVEHDR buffer{};
+    buffer.lpData = silence;
+    buffer.dwBufferLength = sizeof(silence);
+    buffer.dwFlags = WHDR_BEGINLOOP | WHDR_ENDLOOP;
+    buffer.dwLoops = 1200;
+    check(waveOutPrepareHeader(device, &buffer, sizeof(buffer)) == MMSYSERR_NOERROR &&
+          waveOutWrite(device, &buffer, sizeof(buffer)) == MMSYSERR_NOERROR, "cannot start silent source");
+    std::cout << "ready" << std::endl;
+    std::cin.get();
+    waveOutReset(device);
+    waveOutUnprepareHeader(device, &buffer, sizeof(buffer));
+    waveOutClose(device);
+    return 0;
+}
+
+struct Source {
+    QProcess child;
+    router::app::SourceInfo info;
+
+    explicit Source(bool hardware) {
+        uint32_t id = GetCurrentProcessId();
+        if (hardware) {
+            child.start(QCoreApplication::applicationFilePath(), {"--silent-source"});
+            check(child.waitForReadyRead(5000) && child.readLine().trimmed() == "ready", "silent source did not start");
+            id = static_cast<uint32_t>(child.processId());
+        }
+        waitFor([&] {
+            for (const auto &source : AudioRoutePublisher::listAudioSources()) {
+                if (source.processId == id) {
+                    info = source;
+                    return true;
+                }
+            }
+            return false;
+        }, "missing audio session");
+    }
+
+    void close() {
+        if (child.state() != QProcess::NotRunning) {
+            child.write("\n");
+            child.waitForFinished(2000);
+        }
+    }
+
+    ~Source() { close(); }
+};
+
+struct Socket {
+    std::shared_ptr<rtc::WebSocket> socket;
+    std::mutex mutex;
+    std::deque<json> messages;
+
+    void send(const json &message) { socket->send(message.dump()); }
+
+    json take(const std::string &field) {
+        std::lock_guard lock(mutex);
+        auto it = std::find_if(messages.begin(), messages.end(), [&](const json &msg) { return msg.contains(field); });
+        if (it == messages.end()) {
+            return {};
+        }
+        auto result = std::move(*it);
+        messages.erase(it);
+        return result;
+    }
+
+    void play(const std::string &viewer) {
+        send({{"request", "play"}, {"UUID", viewer}, {"session", viewer + "_session"}});
+    }
+
+    json offer(const std::string &viewer) {
+        json msg;
+        waitFor([&] {
+            msg = take("description");
+            return !msg.empty();
+        }, "no SDP offer for " + viewer);
+        check(msg.at("UUID") == viewer, "wrong viewer for SDP offer");
+        return msg;
+    }
+};
+
+struct Server {
+    struct Clients {
+        std::mutex mutex;
+        std::deque<std::shared_ptr<Socket>> pending;
+    };
+    std::shared_ptr<Clients> clients = std::make_shared<Clients>();
+    rtc::WebSocketServer server;
+
+    static rtc::WebSocketServer::Configuration config() {
+        rtc::WebSocketServer::Configuration c;
+        c.bindAddress = "127.0.0.1";
+        c.port = 0;
+        return c;
+    }
+
+    Server() : server(config()) {
+        server.onClient([state = clients](std::shared_ptr<rtc::WebSocket> socket) {
+            auto client = std::make_shared<Socket>();
+            client->socket = std::move(socket);
+            client->socket->onMessage([weak = std::weak_ptr(client)](rtc::message_variant data) {
+                if (auto client = weak.lock(); client && std::holds_alternative<std::string>(data)) {
+                    std::lock_guard lock(client->mutex);
+                    client->messages.push_back(json::parse(std::get<std::string>(data)));
+                }
+            });
+            std::lock_guard lock(state->mutex);
+            state->pending.push_back(client);
+        });
+    }
+
+    std::shared_ptr<Socket> accept(const std::string &stream) {
+        std::shared_ptr<Socket> socket;
+        waitFor([&] {
+            std::lock_guard lock(clients->mutex);
+            if (clients->pending.empty()) {
+                return false;
+            }
+            socket = clients->pending.front();
+            clients->pending.pop_front();
+            return true;
+        }, "no WebSocket connection for " + stream);
+        json seed;
+        waitFor([&] { seed = socket->take("request"); return !seed.empty(); }, "route did not publish");
+        check(seed.at("request") == "seed" && seed.at("streamID") == stream, "wrong published stream");
+        return socket;
+    }
+};
+
+struct Viewer {
+    struct Receiver {
+        std::atomic<int> packets{0};
+        std::shared_ptr<rtc::Track> track;
+    };
+    std::shared_ptr<Receiver> receiver = std::make_shared<Receiver>();
+    rtc::PeerConnection pc;
+
+    enum class Request { Play, Restart, RestartBeforeAnswer };
+
+    Viewer(Socket &socket, const std::string &id, Request request = Request::Play) {
+        if (request == Request::Restart) {
+            socket.send({{"UUID", id}, {"session", "old"}, {"iceRestartRequest", true}});
+        } else {
+            socket.play(id);
+        }
+        const auto message = socket.offer(id);
+        if (request == Request::RestartBeforeAnswer) {
+            socket.send({{"UUID", id}, {"session", "old"}, {"iceRestartRequest", true}});
+        }
+        pc.onTrack([receiver = receiver](std::shared_ptr<rtc::Track> track) {
+            receiver->track = track;
+            int error = 0;
+            auto decoder = std::shared_ptr<OpusDecoder>(opus_decoder_create(48000, 2, &error), opus_decoder_destroy);
+            track->onMessage([weak = std::weak_ptr(receiver), decoder](rtc::message_variant data) {
+                auto state = weak.lock();
+                if (!state || !decoder || !std::holds_alternative<rtc::binary>(data)) {
+                    return;
+                }
+                const auto &bytes = std::get<rtc::binary>(data);
+                if (bytes.size() <= sizeof(rtc::RtpHeader) || rtc::IsRtcp(bytes)) {
+                    return;
+                }
+                const auto *rtp = reinterpret_cast<const rtc::RtpHeader *>(bytes.data());
+                if (rtp->payloadType() != 111 || rtp->getSize() >= bytes.size()) {
+                    return;
+                }
+                float pcm[960]{};
+                const auto *payload = reinterpret_cast<const unsigned char *>(rtp->getBody());
+                if (opus_decode_float(decoder.get(), payload, static_cast<int>(bytes.size() - rtp->getSize()),
+                                      pcm, 480, 0) == 480) {
+                    ++state->packets;
+                }
+            });
+        });
+        pc.setRemoteDescription(rtc::Description(message.at("description").at("sdp").get<std::string>(),
+                                                  rtc::Description::Type::Offer));
+        waitFor([&] { return pc.gatheringState() == rtc::PeerConnection::GatheringState::Complete; },
+                "viewer ICE gathering did not complete");
+        socket.send({{"UUID", id}, {"session", message.at("session")},
+                     {"description", {{"type", "answer"}, {"sdp", std::string(*pc.localDescription())}}}});
+        waitFor([&] {
+            auto candidate = socket.take("candidate");
+            if (!candidate.empty() && candidate.at("UUID") == id) {
+                const auto &payload = candidate.at("candidate");
+                pc.addRemoteCandidate(rtc::Candidate(payload.at("candidate").get<std::string>(),
+                                                     payload.at("sdpMid").get<std::string>()));
+            }
+            return receiver->packets.load() >= 5;
+        }, "viewer did not decode Opus for " + id);
+        if (request == Request::RestartBeforeAnswer) {
+            check(socket.take("description").empty(), "restart superseded an outstanding offer");
+        }
+    }
+};
+
+void exercise(bool hardware) {
+    Source first(hardware);
+    Source second(hardware);
+    Server server;
+    router::app::StartOptions options;
+    options.server = "ws://127.0.0.1:" + std::to_string(server.server.port());
+    options.password = "false";
+    options.streamId = "one";
+    options.iceServers.clear();
+    options.maxViewers = 1;
+    options.answerTimeout = 3s;
+
+    AudioRoutePublisher a;
+    AudioRoutePublisher b;
+    check(a.start(first.info, options), "first route rejected");
+    auto one = server.accept("one");
+    options.streamId = "two";
+    check(b.start(second.info, options), "second route rejected");
+    auto two = server.accept("two");
+    two->send({{"request", "alert"}, {"message", "temporary notice"}});
+    waitFor([&] { return b.status() == "temporary notice"; }, "notice not shown");
+    Viewer continuous(*two, "stable", Viewer::Request::RestartBeforeAnswer);
+    waitFor([&] { return b.viewerCount() == 1; }, "connected viewer was not counted");
+    std::cout << "PASS: decoded Opus on the second route" << std::endl;
+
+    one->play("abandoned");
+    one->offer("abandoned");
+    check(a.viewerCount() == 0, "unanswered offer was counted as a viewer");
+    one->play("blocked");
+    waitFor([&] { return a.status().find("viewer limit") != std::string::npos; }, "viewer limit was ignored");
+    waitFor([&] { return a.status() == "Live"; }, "unanswered offer did not expire");
+    one->play("obsolete");
+    one->offer("obsolete");
+    one->send({{"UUID", "obsolete"}, {"request", "cleanup"}});
+    one->play("invalid");
+    one->offer("invalid");
+    one->send({{"UUID", "invalid"}, {"session", "invalid_session"},
+               {"description", {{"type", "answer"}, {"sdp", "bad answer"}}}});
+    std::cout << "PASS: abandoned offers expired and cleanup released the viewer slot" << std::endl;
+
+    for (int i = 0; i < 5; ++i) {
+        const std::string id = "viewer" + std::to_string(i);
+        Viewer viewer(*one, id);
+        waitFor([&] { return a.viewerCount() == 1; }, "current viewer missing");
+        one->send({{"UUID", id}, {"bye", true}});
+        waitFor([&] { return a.viewerCount() == 0; }, "departed viewer retained");
+    }
+    check(continuous.receiver->packets.load() > 50, "second stream stalled during viewer churn");
+    waitFor([&] { return b.status() == "Live"; }, "temporary notice obscured the live status");
+    std::cout << "PASS: five viewers connected, decoded and disconnected with a second stream active" << std::endl;
+
+    two->socket->close();
+    waitFor([&] { return !b.isLive() && b.isRunning(); }, "second route did not enter recovery");
+    const int received = continuous.receiver->packets.load();
+    two = server.accept("two");
+    check(continuous.receiver->packets.load() > received + 5, "audio stalled during signaling recovery");
+    Viewer restarted(*two, "stable", Viewer::Request::Restart);
+    waitFor([&] { return b.viewerCount() == 1; }, "ICE restart lost a viewer");
+    std::cout << "PASS: audio continued through signaling recovery and ICE restart succeeded" << std::endl;
+
+    one->socket->close();
+    waitFor([&] { return !a.isLive() && a.isRunning(); }, "drop did not enter recovery");
+    one = server.accept("one");
+    one->socket->close();
+    one = server.accept("one");
+    one->send({{"request", "alert"}, {"message", "streamid-already-published"}});
+    waitFor([&] { return !a.isRunning(); }, "collision did not stop the reconnecting route");
+    check(!a.isLive() && a.shareLink().empty() && a.lastError() == "streamid-already-published",
+          "reconnect overwrote collision state");
+    check(b.isLive(), "collision stopped an unrelated stream");
+    check(b.viewerCount() == 1, "collision removed an unrelated viewer");
+    std::cout << "PASS: repeated signaling drops and a collision on reconnect" << std::endl;
+
+    options.streamId = "one";
+    check(a.start(first.info, options), "could not restart first route");
+    one = server.accept("one");
+    one->send({{"request", "alert"}, {"message", "streamid-already-published"}});
+    waitFor([&] { return !a.isRunning(); }, "initial collision did not stop the route");
+    check(!a.isLive() && a.lastError() == "streamid-already-published", "startup overwrote collision state");
+
+    options.password.clear();
+    check(a.start(first.info, options), "default-password route rejected");
+    one = server.accept("one808d64");
+    waitFor([&] { return a.isLive(); }, "default-password route did not go live");
+    const auto link = a.shareLink();
+    one->socket->close();
+    one = server.accept("one808d64");
+    waitFor([&] { return a.isLive(); }, "default-password route did not recover");
+    check(!link.empty() && link == a.shareLink(), "view URL changed during reconnect");
+    std::cout << "PASS: default-password reconnect preserves stream ID and link" << std::endl;
+
+    if (hardware) {
+        a.stop();
+        second.close();
+        waitFor([&] { return !b.isRunning(); }, "source exit did not stop the route");
+        check(!b.isLive() && b.lastError().find("source ended") != std::string::npos, "source exit was not reported");
+        std::cout << "PASS: Windows process exit stopped capture" << std::endl;
+    } else {
+        two->socket->close();
+        waitFor([&] { return !b.isLive(); }, "drop on second route was missed");
+        const auto start = std::chrono::steady_clock::now();
+        b.stop();
+        check(std::chrono::steady_clock::now() - start < 1s, "Stop waited through reconnect backoff");
+#ifndef VDO_TEST_WASAPI
+        one->socket->close();
+        waitFor([&] { return !a.isLive(); }, "failed to enter reconnect before capture loss");
+        versus::audio::failTestCapture();
+        waitFor([&] { return !a.isRunning(); }, "capture failure did not stop recovery");
+        check(a.lastError() == "Audio capture stopped.", "signaling status hid a capture failure");
+#endif
+    }
+    std::cout << "PASS: startup collision and clean shutdown" << std::endl;
+}
+}  // namespace
+
+int main(int argc, char **argv) {
+    QCoreApplication app(argc, argv);
+    try {
+        if (app.arguments().contains("--silent-source")) {
+            return silentSource();
+        }
+#ifdef VDO_TEST_WASAPI
+        exercise(true);
+#else
+        exercise(false);
+#endif
+        return 0;
+    } catch (const std::exception &e) {
+        std::cerr << "FAIL: " << e.what() << std::endl;
+        return 1;
+    }
+}

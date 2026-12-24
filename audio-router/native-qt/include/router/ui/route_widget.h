@@ -30,10 +30,12 @@ class RouteWidget : public QFrame {
     void setViewUrl(const QString &url);
     void setMeter(float rms, float peak);
     void setLive(bool live);
+    void setReplacementAvailable(bool available);
 
   signals:
     void startRequested();
     void stopRequested();
+    void replaceSourceRequested();
     void removeRequested();
     void configurationChanged();
 
@@ -53,6 +55,7 @@ class RouteWidget : public QFrame {
     QPushButton *openLinkButton_ = nullptr;
     QPushButton *startButton_ = nullptr;
     QPushButton *stopButton_ = nullptr;
+    QPushButton *replaceButton_ = nullptr;
     QPushButton *removeButton_ = nullptr;
 };
 

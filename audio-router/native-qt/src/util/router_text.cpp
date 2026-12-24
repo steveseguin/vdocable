@@ -129,8 +129,7 @@ std::string makeDefaultStreamId(const router::app::SourceInfo &source, uint64_t 
 std::string formatSourceLabel(const router::app::SourceInfo &source) {
     std::string label = preferredDisplayName(source);
     const std::string executableName = trimCopy(source.executableName);
-    const std::string displayName = trimCopy(source.displayName);
-    if (!executableName.empty() && executableName != displayName) {
+    if (!executableName.empty() && executableName != label) {
         label += " [" + executableName + "]";
     }
     label += " (PID " + std::to_string(source.processId) + ")";

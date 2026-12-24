@@ -2,6 +2,7 @@
 
 #include <QMainWindow>
 
+#include <functional>
 #include <memory>
 #include <vector>
 
@@ -23,7 +24,9 @@ class MainWindow : public QMainWindow {
     Q_OBJECT
 
   public:
-    explicit MainWindow(QSettings *settings, QWidget *parent = nullptr);
+    using SourceProvider = std::function<std::vector<router::app::SourceInfo>()>;
+    explicit MainWindow(QSettings *settings, QWidget *parent = nullptr,
+                        SourceProvider sources = router::app::AudioRoutePublisher::listAudioSources);
     ~MainWindow() override;
 
   protected:
@@ -42,6 +45,8 @@ class MainWindow : public QMainWindow {
     void applyTheme();
     void refreshSources();
     void addRouteFromSelection();
+    void attachRoute(std::unique_ptr<RouteEntry> entry);
+    void updateSelection();
     void startRoute(RouteEntry &route);
     void stopRoute(RouteEntry &route);
     void removeRoute(RouteEntry *route);
@@ -53,6 +58,7 @@ class MainWindow : public QMainWindow {
     QString routePublishKey(const RouteEntry &route) const;
 
     QSettings *settings_;
+    SourceProvider sourceProvider_;
     QListWidget *sourceList_ = nullptr;
     QPushButton *refreshSourcesButton_ = nullptr;
     QPushButton *addRouteButton_ = nullptr;

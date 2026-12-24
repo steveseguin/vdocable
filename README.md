@@ -13,7 +13,7 @@ Local workflows:
 
 ```powershell
 cmake -S audio-router/native-qt -B audio-router/native-qt/build-local -G "Visual Studio 17 2022" -A x64 -DVDO_CABLE_BUILD_TESTS=ON
-cmake --build audio-router/native-qt/build-local --config Release --target vdocable vdocable_logic_test vdocable_ui_test
+cmake --build audio-router/native-qt/build-local --config Release --target vdocable vdocable_logic_test vdocable_ui_test vdocable_stream_test
 ctest --test-dir audio-router/native-qt/build-local -C Release --output-on-failure
 powershell -NoProfile -ExecutionPolicy Bypass -File .\audio-router\native-qt\qa\run-fast-gate.ps1 -BuildDir build-local -Configuration Release
 powershell -NoProfile -ExecutionPolicy Bypass -File .\audio-router\native-qt\qa\run-stability-gate.ps1 -BuildDir build-local -Configuration Release -Iterations 3
@@ -21,7 +21,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\audio-router\native-qt\qa\
 
 Route safety and signaling behavior:
 
-- The app checks the saved process ID and executable against current audio sessions before capture. If the original application restarted with a new process ID, refresh the source list and add it again.
+- The app checks the saved process ID and executable before capture. When that process exits, its route stops. To reuse the same link after an app restart, select the new process under **Sources**, click **Replace Source** on the stopped route, then click **Start**. The stream ID, room, password and label stay in place.
+- Each live route shows how many viewers have an open audio track. Unanswered requests expire and release their viewer slots.
 - Start All leaves live routes connected.
 - The UI blocks duplicate local Stream IDs based on the effective published ID, including password/salt hashing behavior.
 - Server collision alerts such as `streamid-already-published` stop the affected route and surface a warning.

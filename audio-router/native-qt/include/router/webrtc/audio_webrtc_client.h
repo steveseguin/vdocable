@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <string>
@@ -7,45 +8,21 @@
 
 namespace router::webrtc {
 
-struct EncodedAudioPacket {
-    std::vector<uint8_t> data;
-    int64_t pts = 0;
-    uint32_t sampleRate = 48000;
-    uint16_t channels = 2;
-};
-
-struct PeerConfig {
-    std::vector<std::string> iceServers;
-};
-
-enum class ConnectionState {
-    Disconnected,
-    Connecting,
-    Connected,
-    Failed
-};
-
+// Negotiation belongs to the route worker. The capture thread keeps a shared
+// owner while sending so neither the track nor its RTP state can be reset.
 class AudioWebRtcClient {
   public:
-    using IceCandidateCallback = std::function<void(const std::string &candidate, const std::string &mid, int mlineIndex)>;
-    using StateCallback = std::function<void(ConnectionState)>;
+    using IceCallback = std::function<void(std::string, std::string)>;
 
-    AudioWebRtcClient();
+    AudioWebRtcClient(const std::vector<std::string> &iceServers, IceCallback onCandidate);
     ~AudioWebRtcClient();
 
-    bool initialize(const PeerConfig &config);
-    void shutdown();
-
-    bool setRemoteDescription(const std::string &sdp, const std::string &type);
     std::string createOffer();
-    std::string createAnswer(const std::string &offer);
-    void addRemoteCandidate(const std::string &candidate, const std::string &mid, int mlineIndex);
-
-    void setIceCandidateCallback(IceCandidateCallback cb);
-    void setStateCallback(StateCallback cb);
-
-    bool sendAudio(const EncodedAudioPacket &packet);
+    void setAnswer(const std::string &sdp);
+    void addRemoteCandidate(const std::string &candidate, const std::string &mid);
+    bool disconnected() const;
     bool hasActiveAudioTrack() const;
+    bool sendAudio(const std::vector<uint8_t> &data, int64_t pts100ns);
 
   private:
     struct Impl;

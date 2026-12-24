@@ -4,6 +4,8 @@
 #include <QApplication>
 #include <QLabel>
 #include <QLineEdit>
+#include <QListWidget>
+#include <QPushButton>
 #include <QSettings>
 #include <QSpinBox>
 #include <QTemporaryDir>
@@ -33,7 +35,8 @@ int main(int argc, char *argv[]) {
     settings.beginWriteArray("routes");
     for (int i = 0; i < 2; ++i) {
         settings.setArrayIndex(i);
-        settings.setValue("processId", 0xfffffffeu - i);
+        settings.setValue("processId", i == 0 ? 0xfffffffeu : 101u);
+        settings.setValue("label", i == 0 ? "Game" : "Voice");
         settings.setValue("executableName", "player.exe");
         settings.setValue("streamId", QString("mix_%1").arg(i));
         settings.setValue("room", "studio");
@@ -42,7 +45,8 @@ int main(int argc, char *argv[]) {
     settings.endArray();
 
     {
-        router::ui::MainWindow window(&settings);
+        std::vector<router::app::SourceInfo> sources{{101, "player.exe", "Player A"}, {102, "player.exe", "Player B"}};
+        router::ui::MainWindow window(&settings, nullptr, [&] { return sources; });
         const auto routes = window.findChildren<router::ui::RouteWidget *>();
         expect(routes.size() == 2, "loading publisher defaults discarded saved routes");
         expect(routes[0]->streamId() == "mix_0" && routes[1]->streamId() == "mix_1", "route IDs changed");
@@ -53,6 +57,37 @@ int main(int argc, char *argv[]) {
         routes[0]->startRequested();
         const auto *status = routes[0]->findChild<QLabel *>("routeStatus");
         expect(status && status->text().contains("source unavailable"), "a missing source must stop before capture");
+        auto *list = window.findChild<QListWidget *>();
+        list->setCurrentRow(1);
+        auto *replace = routes[0]->findChild<QPushButton *>("replaceSource");
+        expect(replace && replace->isEnabled(), "selected source should be available for a stopped route");
+        window.setAttribute(Qt::WA_DontShowOnScreen);
+        window.resize(1024, 640);
+        window.show();
+        app.processEvents();
+        expect(window.width() <= 1024 && window.height() <= 640, "window exceeds a laptop display");
+        routes[1]->setStatusText("Live - 1 viewer", false);
+        const auto *viewerStatus = routes[1]->findChild<QLabel *>("routeStatus");
+        expect(viewerStatus && !viewerStatus->wordWrap(), "short live status should fit on one line");
+        const auto preview = qEnvironmentVariable("VDO_TEST_PREVIEW");
+        if (!preview.isEmpty()) {
+            window.resize(1200, 820);
+            routes[1]->setLive(true);
+            routes[1]->setMeter(0.19f, 0.57f);
+            routes[1]->setViewUrl("https://vdo.ninja/?view=edited&room=studio");
+            app.processEvents();
+            expect(window.grab().save(preview), "failed to save example route preview");
+        }
+        routes[0]->setLive(true);
+        expect(!replace->isEnabled(), "cannot change a live route's source");
+        routes[0]->setLive(false);
+        list->setCurrentRow(0);
+        list->setCurrentRow(1);
+        replace->click();
+        expect(settings.value("routes/1/processId").toUInt() == 102 && !replace->isEnabled(),
+               "replacement should use only the selected process");
+        expect(routes[0]->streamId() == "mix_0" && routes[0]->room() == "studio" &&
+               routes[0]->password() == "example", "replacement must retain route settings");
 
         routes[0]->setRoom("");
         routes[0]->setPassword("a+b @#!");

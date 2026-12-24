@@ -78,6 +78,8 @@ int main() {
     fallback.processId = 17;
     expect(router::util::preferredDisplayName(fallback) == "Process 17", "fallback label should use pid");
     expect(router::util::makeDefaultStreamId(fallback, 99ULL) == "audio_99", "fallback stream id should use audio prefix");
+    fallback.executableName = "player.exe";
+    expect(router::util::formatSourceLabel(fallback) == "player.exe (PID 17)", "avoid repeating an executable name");
 
     const std::array<std::string, 5> fuzzInputs = {
         " stream id ",

@@ -27,8 +27,12 @@ RouteWidget::RouteWidget(QWidget *parent)
     auto *headerLayout = new QHBoxLayout();
     sourceLabel_ = new QLabel(this);
     sourceLabel_->setObjectName("routeSource");
+    sourceLabel_->setTextFormat(Qt::PlainText);
+    sourceLabel_->setWordWrap(true);
     statusLabel_ = new QLabel("Stopped", this);
     statusLabel_->setObjectName("routeStatus");
+    statusLabel_->setTextFormat(Qt::PlainText);
+    statusLabel_->setWordWrap(true);
     headerLayout->addWidget(sourceLabel_, 1);
     headerLayout->addWidget(statusLabel_);
     outerLayout->addLayout(headerLayout);
@@ -65,6 +69,7 @@ RouteWidget::RouteWidget(QWidget *parent)
     viewUrlInput_->setPlaceholderText("View link will appear after publish");
     copyLinkButton_ = new QPushButton("Copy Link", this);
     openLinkButton_ = new QPushButton("Open", this);
+    openLinkButton_->setProperty("secondary", true);
     copyLinkButton_->setEnabled(false);
     openLinkButton_->setEnabled(false);
     linkLayout->addWidget(viewUrlInput_, 1);
@@ -76,15 +81,23 @@ RouteWidget::RouteWidget(QWidget *parent)
     startButton_ = new QPushButton("Start", this);
     stopButton_ = new QPushButton("Stop", this);
     removeButton_ = new QPushButton("Remove", this);
+    replaceButton_ = new QPushButton("Replace Source", this);
+    replaceButton_->setProperty("secondary", true);
+    removeButton_->setProperty("secondary", true);
+    replaceButton_->setObjectName("replaceSource");
+    replaceButton_->setEnabled(false);
+    replaceButton_->setToolTip("Stop this route and select an application in Sources to reuse these settings.");
     stopButton_->setEnabled(false);
     actionLayout->addWidget(startButton_);
     actionLayout->addWidget(stopButton_);
     actionLayout->addStretch();
+    actionLayout->addWidget(replaceButton_);
     actionLayout->addWidget(removeButton_);
     outerLayout->addLayout(actionLayout);
 
     connect(startButton_, &QPushButton::clicked, this, &RouteWidget::startRequested);
     connect(stopButton_, &QPushButton::clicked, this, &RouteWidget::stopRequested);
+    connect(replaceButton_, &QPushButton::clicked, this, &RouteWidget::replaceSourceRequested);
     connect(removeButton_, &QPushButton::clicked, this, &RouteWidget::removeRequested);
     connect(copyLinkButton_, &QPushButton::clicked, this, &RouteWidget::copyLink);
     connect(openLinkButton_, &QPushButton::clicked, this, &RouteWidget::openLink);
@@ -131,13 +144,21 @@ void RouteWidget::setSourceLabel(const QString &value) {
 }
 
 void RouteWidget::setStatusText(const QString &text, bool error) {
+    if (statusLabel_->text() == text && statusLabel_->property("error").toBool() == error) {
+        return;
+    }
     statusLabel_->setText(text);
+    statusLabel_->setWordWrap(text.size() > 30);
+    statusLabel_->setProperty("publishing", !error && text.startsWith("Live - "));
     statusLabel_->setProperty("error", error);
     style()->unpolish(statusLabel_);
     style()->polish(statusLabel_);
 }
 
 void RouteWidget::setStreamIdConflict(bool conflict, const QString &tooltip) {
+    if (streamIdInput_->property("error").toBool() == conflict && streamIdInput_->toolTip() == tooltip) {
+        return;
+    }
     streamIdInput_->setProperty("error", conflict);
     streamIdInput_->setToolTip(conflict ? tooltip : QString());
     style()->unpolish(streamIdInput_);
@@ -145,6 +166,9 @@ void RouteWidget::setStreamIdConflict(bool conflict, const QString &tooltip) {
 }
 
 void RouteWidget::setViewUrl(const QString &url) {
+    if (viewUrlInput_->text() == url) {
+        return;
+    }
     viewUrlInput_->setText(url);
     const bool hasUrl = !url.trimmed().isEmpty();
     copyLinkButton_->setEnabled(hasUrl);
@@ -165,6 +189,13 @@ void RouteWidget::setLive(bool live) {
     labelInput_->setEnabled(!live);
     startButton_->setEnabled(!live);
     stopButton_->setEnabled(live);
+    if (live) {
+        replaceButton_->setEnabled(false);
+    }
+}
+
+void RouteWidget::setReplacementAvailable(bool available) {
+    replaceButton_->setEnabled(available && startButton_->isEnabled());
 }
 
 void RouteWidget::copyLink() {
