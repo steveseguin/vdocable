@@ -1,7 +1,9 @@
 #include "router/ui/route_widget.h"
 
 #include <QClipboard>
+#include <QComboBox>
 #include <QDesktopServices>
+#include <QEvent>
 #include <QGridLayout>
 #include <QGuiApplication>
 #include <QHBoxLayout>
@@ -9,11 +11,15 @@
 #include <QLineEdit>
 #include <QProgressBar>
 #include <QPushButton>
+#include <QSignalBlocker>
+#include <QSlider>
+#include <QSpinBox>
 #include <QStyle>
 #include <QTimer>
 #include <QUrl>
 #include <QUrlQuery>
 #include <QVBoxLayout>
+#include <cmath>
 
 namespace router::ui {
 
@@ -23,8 +29,8 @@ RouteWidget::RouteWidget(QWidget *parent)
     setFrameShape(QFrame::StyledPanel);
 
     auto *outerLayout = new QVBoxLayout(this);
-    outerLayout->setContentsMargins(16, 16, 16, 16);
-    outerLayout->setSpacing(12);
+    outerLayout->setContentsMargins(14, 12, 14, 12);
+    outerLayout->setSpacing(9);
 
     auto *headerLayout = new QHBoxLayout();
     sourceLabel_ = new QLabel(this);
@@ -35,15 +41,23 @@ RouteWidget::RouteWidget(QWidget *parent)
     statusLabel_->setObjectName("routeStatus");
     statusLabel_->setTextFormat(Qt::PlainText);
     statusLabel_->setWordWrap(true);
+    feedbackLabel_ = new QLabel(this);
+    feedbackLabel_->setObjectName("feedback");
+    feedbackLabel_->hide();
     headerLayout->addWidget(sourceLabel_, 1);
+    headerLayout->addWidget(feedbackLabel_);
     headerLayout->addWidget(statusLabel_);
     outerLayout->addLayout(headerLayout);
 
-    auto *formLayout = new QGridLayout();
+    form_ = new QWidget(this);
+    form_->setObjectName("routeSettings");
+    auto *formLayout = new QGridLayout(form_);
+    formLayout->setContentsMargins(0, 0, 0, 0);
     formLayout->setHorizontalSpacing(10);
     formLayout->setVerticalSpacing(8);
 
     streamIdInput_ = new QLineEdit(this);
+    streamIdInput_->setObjectName("streamId");
     roomInput_ = new QLineEdit(this);
     passwordInput_ = new QLineEdit(this);
     passwordInput_->setEchoMode(QLineEdit::Password);
@@ -57,15 +71,75 @@ RouteWidget::RouteWidget(QWidget *parent)
     formLayout->addWidget(passwordInput_, 1, 1);
     formLayout->addWidget(new QLabel("Label", this), 1, 2);
     formLayout->addWidget(labelInput_, 1, 3);
-    outerLayout->addLayout(formLayout);
+    outerLayout->addWidget(form_);
+
+    auto *controls = new QHBoxLayout();
+    muteButton_ = new QPushButton("Mute", this);
+    muteButton_->setObjectName("routeMute");
+    muteButton_->setCheckable(true);
+    muteButton_->setProperty("secondary", true);
+    muteButton_->setToolTip("Send silence without disconnecting viewers or muting Windows.");
+    gainSlider_ = new QSlider(Qt::Horizontal, this);
+    gainSlider_->setObjectName("gainSlider");
+    gainSlider_->setAccessibleName("Output gain in decibels");
+    gainSlider_->setRange(audio::MinGainDb, audio::MaxGainDb);
+    gainSlider_->setMinimumWidth(54);
+    gainInput_ = new QSpinBox(this);
+    gainInput_->setObjectName("gainDb");
+    gainInput_->setRange(audio::MinGainDb, audio::MaxGainDb);
+    gainInput_->setSuffix(" dB");
+    gainInput_->setKeyboardTracking(false);
+    gainInput_->setAccessibleName("Output gain");
+    auto *reset = new QPushButton("Reset", this);
+    reset->setObjectName("resetGain");
+    reset->setProperty("secondary", true);
+    reset->setToolTip("Reset gain to 0 dB.");
+    monoButton_ = new QPushButton("Mono", this);
+    monoButton_->setObjectName("mono");
+    monoButton_->setProperty("secondary", true);
+    monoButton_->setCheckable(true);
+    monoButton_->setToolTip("Average left and right into both channels.");
+    bitrateInput_ = new QComboBox(this);
+    bitrateInput_->setObjectName("bitrate");
+    bitrateInput_->setAccessibleName("Opus bitrate per viewer");
+    bitrateInput_->setToolTip("Opus bitrate per viewer. Lower rates use less upload bandwidth.");
+    for (const auto kbps : audio::BitratesKbps) {
+        bitrateInput_->addItem(QString("%1 kbps").arg(kbps), kbps);
+    }
+    bitrateInput_->setCurrentIndex(bitrateInput_->findData(audio::DefaultBitrateKbps));
+    // Mouse-wheel navigation in the enclosing scroll area must never change a live mix.
+    gainSlider_->installEventFilter(this);
+    gainInput_->installEventFilter(this);
+    bitrateInput_->installEventFilter(this);
+    controls->addWidget(muteButton_);
+    controls->addWidget(new QLabel("Gain", this));
+    controls->addWidget(gainSlider_, 1);
+    controls->addWidget(gainInput_);
+    controls->addWidget(reset);
+    controls->addWidget(monoButton_);
+    controls->addWidget(bitrateInput_);
+    outerLayout->addLayout(controls);
+
+    connect(gainSlider_, &QSlider::valueChanged, gainInput_, &QSpinBox::setValue);
+    connect(gainInput_, &QSpinBox::valueChanged, gainSlider_, &QSlider::setValue);
+    connect(gainInput_, &QSpinBox::valueChanged, this, &RouteWidget::mixChanged);
+    connect(reset, &QPushButton::clicked, this, [this] { gainInput_->setValue(0); });
+    connect(monoButton_, &QPushButton::toggled, this, &RouteWidget::mixChanged);
+    connect(bitrateInput_, &QComboBox::currentIndexChanged, this, &RouteWidget::mixChanged);
+    connect(muteButton_, &QPushButton::toggled, this, [this](bool muted) {
+        muteButton_->setText(muted ? "Unmute" : "Mute");
+        emit mixChanged();
+    });
 
     meterBar_ = new QProgressBar(this);
-    meterBar_->setRange(0, 100);
+    meterBar_->setObjectName("outputMeter");
+    meterBar_->setRange(0, 600);
     meterBar_->setValue(0);
-    meterBar_->setFormat("Audio idle");
+    meterBar_->setFormat("Stopped");
+    meterBar_->setToolTip("Output after gain, mono and mute. Reduce gain if the clip warning appears.");
     outerLayout->addWidget(meterBar_);
 
-    auto *linkLayout = new QHBoxLayout();
+    linkLayout_ = new QHBoxLayout();
     viewUrlInput_ = new QLineEdit(this);
     viewUrlInput_->setObjectName("viewUrl");
     viewUrlInput_->setReadOnly(true);
@@ -82,13 +156,13 @@ RouteWidget::RouteWidget(QWidget *parent)
     openLinkButton_->setProperty("secondary", true);
     copyLinkButton_->setEnabled(false);
     openLinkButton_->setEnabled(false);
-    linkLayout->addWidget(viewUrlInput_, 1);
-    linkLayout->addWidget(showLinkButton_);
-    linkLayout->addWidget(copyLinkButton_);
-    linkLayout->addWidget(openLinkButton_);
-    outerLayout->addLayout(linkLayout);
+    linkLayout_->addWidget(viewUrlInput_, 1);
+    linkLayout_->addWidget(showLinkButton_);
+    linkLayout_->addWidget(copyLinkButton_);
+    linkLayout_->addWidget(openLinkButton_);
+    outerLayout->addLayout(linkLayout_);
 
-    auto *actionLayout = new QHBoxLayout();
+    actions_ = new QHBoxLayout();
     startButton_ = new QPushButton("Start", this);
     stopButton_ = new QPushButton("Stop", this);
     removeButton_ = new QPushButton("Remove", this);
@@ -99,12 +173,12 @@ RouteWidget::RouteWidget(QWidget *parent)
     replaceButton_->setEnabled(false);
     replaceButton_->setToolTip("Stop this route and select an application in Sources to reuse these settings.");
     stopButton_->setEnabled(false);
-    actionLayout->addWidget(startButton_);
-    actionLayout->addWidget(stopButton_);
-    actionLayout->addStretch();
-    actionLayout->addWidget(replaceButton_);
-    actionLayout->addWidget(removeButton_);
-    outerLayout->addLayout(actionLayout);
+    actions_->addWidget(startButton_);
+    actions_->addWidget(stopButton_);
+    actions_->addStretch();
+    actions_->addWidget(replaceButton_);
+    actions_->addWidget(removeButton_);
+    outerLayout->addLayout(actions_);
 
     connect(startButton_, &QPushButton::clicked, this, &RouteWidget::startRequested);
     connect(stopButton_, &QPushButton::clicked, this, &RouteWidget::stopRequested);
@@ -132,6 +206,15 @@ RouteWidget::RouteWidget(QWidget *parent)
     connect(roomInput_, &QLineEdit::textChanged, this, &RouteWidget::configurationChanged);
     connect(passwordInput_, &QLineEdit::textChanged, this, &RouteWidget::configurationChanged);
     connect(labelInput_, &QLineEdit::textChanged, this, &RouteWidget::configurationChanged);
+}
+
+bool RouteWidget::eventFilter(QObject *watched, QEvent *event) {
+    if (event->type() == QEvent::Wheel &&
+        (watched == gainSlider_ || watched == gainInput_ || watched == bitrateInput_)) {
+        event->ignore();
+        return true;
+    }
+    return QFrame::eventFilter(watched, event);
 }
 
 QString RouteWidget::streamId() const {
@@ -209,14 +292,100 @@ void RouteWidget::setViewUrl(const QString &url) {
     openLinkButton_->setToolTip(privateLink ? "Opens the full link, including the password, in your browser." : "");
 }
 
-void RouteWidget::setMeter(float rms, float peak) {
-    const int peakPercent = qBound(0, static_cast<int>(peak * 100.0f), 100);
-    const int rmsPercent = qBound(0, static_cast<int>(rms * 100.0f), 100);
-    meterBar_->setValue(peakPercent);
-    meterBar_->setFormat(QString("RMS %1% / Peak %2%").arg(rmsPercent).arg(peakPercent));
+audio::MixSettings RouteWidget::mix() const {
+    return audio::checkedMix(gainInput_->value(), bitrateInput_->currentData().toInt(),
+                             monoButton_->isChecked(), muteButton_->isChecked());
+}
+
+void RouteWidget::setMix(const audio::MixSettings &settings) {
+    const QSignalBlocker blocker(this);
+    gainInput_->setValue(settings.gainDb);
+    muteButton_->setChecked(settings.muted);
+    monoButton_->setChecked(settings.mono);
+    bitrateInput_->setCurrentIndex(bitrateInput_->findData(static_cast<int>(settings.bitrateKbps)));
+}
+
+void RouteWidget::setMasterMuted(bool muted) {
+    masterMuted_ = muted;
+    muteButton_->setEnabled(!muted);
+    if (muted) {
+        setMeter({});
+    }
+}
+
+void RouteWidget::setCompact(bool compact) {
+    if (compact == compact_) {
+        return;
+    }
+    compact_ = compact;
+    form_->setVisible(!compact);
+    replaceButton_->setVisible(!compact);
+    removeButton_->setVisible(!compact);
+    auto *from = compact ? actions_ : linkLayout_;
+    auto *to = compact ? linkLayout_ : actions_;
+    from->removeWidget(startButton_);
+    from->removeWidget(stopButton_);
+    to->insertWidget(0, startButton_);
+    to->insertWidget(1, stopButton_);
+}
+
+void RouteWidget::setMeter(const audio::Levels &levels) {
+    const auto db = [](float level) { return 20.0f * std::log10(std::max(level, 0.00001f)); };
+    const bool muted = masterMuted_ || muteButton_->isChecked();
+    const bool clip = running_ && !muted && levels.clipped;
+    const auto peak = db(levels.peak);
+    meterBar_->setValue(running_ && !muted ? qBound(0, qRound(600 + peak * 10), 600) : 0);
+    QString text;
+    if (muted) {
+        text = masterMuted_ ? "All routes muted" : "Muted";
+        if (running_) {
+            text += levels.inputActive ? "  /  Input active" : "  /  Input quiet";
+        }
+    } else if (!running_) {
+        text = "Stopped";
+    } else if (clip) {
+        text = "Clipping detected  /  Reduce gain";
+    } else if (levels.peak < 0.0001f && !levels.inputActive) {
+        text = "No input signal  /  Play audio in the selected app";
+    } else {
+        text = QString("RMS %1    Peak %2 dBFS").arg(db(levels.rms), 0, 'f', 1).arg(peak, 0, 'f', 1);
+    }
+    meterBar_->setFormat(text);
+    const QString state = muted ? "muted" : clip ? "clip" : peak >= -6 ? "high" : "normal";
+    if (meterBar_->property("level") != state) {
+        meterBar_->setProperty("level", state);
+        style()->unpolish(meterBar_);
+        style()->polish(meterBar_);
+    }
+}
+
+void RouteWidget::setFeedback(const webrtc::RouteFeedback &feedback) {
+    feedbackLabel_->setVisible(feedback.viewers > 0);
+    if (!feedback.viewers) {
+        return;
+    }
+    QString text = "Awaiting stats";
+    if (feedback.reporting) {
+        text = QString("%1% loss").arg(feedback.maxLossPercent, 0, 'f', 1);
+        if (feedback.maxRttMs >= 0) {
+            text += QString("   %1 ms RTT").arg(feedback.maxRttMs);
+        }
+    }
+    feedbackLabel_->setText(text);
+    feedbackLabel_->setToolTip(QString("%1 of %2 viewers reported in the last 10 seconds. "
+        "Shows the highest packet loss and round-trip time reported across viewers.")
+        .arg(feedback.reporting).arg(feedback.viewers));
+    const bool warning = feedback.maxLossPercent >= 2 || feedback.maxRttMs >= 300;
+    if (feedbackLabel_->property("warning").toBool() != warning) {
+        feedbackLabel_->setProperty("warning", warning);
+        style()->unpolish(feedbackLabel_);
+        style()->polish(feedbackLabel_);
+    }
 }
 
 void RouteWidget::setLive(bool live) {
+    running_ = live;
+    removeButton_->setEnabled(!live);
     streamIdInput_->setEnabled(!live);
     roomInput_->setEnabled(!live);
     passwordInput_->setEnabled(!live);

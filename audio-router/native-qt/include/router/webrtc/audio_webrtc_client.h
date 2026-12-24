@@ -1,5 +1,7 @@
 #pragma once
 
+#include "router/webrtc/receiver_report.h"
+
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -22,6 +24,7 @@ class AudioWebRtcClient {
     void addRemoteCandidate(const std::string &candidate, const std::string &mid);
     bool disconnected() const;
     bool hasActiveAudioTrack() const;
+    std::optional<ReceiverReport> receiverReport() const;
     bool sendAudio(const std::vector<uint8_t> &data, int64_t pts100ns);
 
   private:

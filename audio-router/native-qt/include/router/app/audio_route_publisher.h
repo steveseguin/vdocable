@@ -9,6 +9,8 @@
 #include <vector>
 
 #include "router/app/source_info.h"
+#include "router/audio/route_mixer.h"
+#include "router/webrtc/receiver_report.h"
 
 namespace router::app {
 
@@ -40,8 +42,9 @@ class AudioRoutePublisher {
     bool isRunning() const;
     bool isLive() const;
     int viewerCount() const;
-    float audioLevelRms() const;
-    float audioPeak() const;
+    webrtc::RouteFeedback feedback() const;
+    void setMix(audio::MixSettings mix);
+    audio::Levels levels() const;
     std::string status() const;
     std::string shareLink() const;
     std::string lastError() const;
@@ -51,7 +54,11 @@ class AudioRoutePublisher {
     void setState(std::string status, std::string link = {}, bool error = false);
 
     std::atomic<bool> running_{false};
-    std::atomic<int> viewerCount_{0};
+    std::atomic<audio::MixSettings> mix_{audio::MixSettings{}};
+    std::atomic<int64_t> lastInputMs_{0};
+    std::atomic<int64_t> lastOutputMs_{0};
+    std::atomic<int64_t> lastClipMs_{0};
+    webrtc::RouteFeedback feedback_;
     std::atomic<float> audioLevelRms_{0.0f};
     std::atomic<float> audioPeak_{0.0f};
     mutable std::mutex stateMutex_;

@@ -115,6 +115,8 @@ endif()
 
 set(ROUTER_SOURCES
     src/app/audio_route_publisher.cpp
+    src/audio/route_mixer.cpp
+    src/webrtc/receiver_report.cpp
     src/ui/main_window.cpp
     src/ui/route_widget.cpp
     src/util/router_text.cpp
@@ -204,6 +206,10 @@ if(VDO_CABLE_BUILD_TESTS)
     target_link_libraries(vdocable_logic_test PRIVATE Threads::Threads)
     target_link_libraries(vdocable_logic_test PRIVATE mbedcrypto)
     add_test(NAME vdocable_logic_test COMMAND vdocable_logic_test)
+    add_executable(vdocable_audio_test tests/router_audio_test.cpp
+        src/audio/route_mixer.cpp src/webrtc/receiver_report.cpp)
+    target_include_directories(vdocable_audio_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME vdocable_audio_test COMMAND vdocable_audio_test)
     add_executable(vdocable_ui_test tests/main_window_test.cpp)
     target_link_libraries(vdocable_ui_test PRIVATE vdocable_core)
     add_test(NAME vdocable_ui_test COMMAND vdocable_ui_test)

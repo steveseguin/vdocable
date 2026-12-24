@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <deque>
 #include <iostream>
 #include <memory>
@@ -23,6 +24,7 @@
 #ifndef VDO_TEST_WASAPI
 namespace versus::audio {
 void failTestCapture();
+bool loadTestInput();
 }
 #endif
 
@@ -218,13 +220,23 @@ void exerciseBrowser(bool hardware) {
         return !browser->take("receivedAudio").empty();
     }, "browser did not receive audio", 20s);
     check(route.viewerCount() == 1, "browser was not counted");
+    waitFor([&] {
+        const auto stats = route.feedback();
+        return stats.reporting == 1 && stats.maxRttMs >= 0;
+    }, "no WebRTC receiver report with round-trip time", 12s);
+    const auto stats = route.feedback();
+    std::cerr << "Receiver feedback: " << stats.maxLossPercent << "% loss, " << stats.maxRttMs << " ms RTT"
+              << std::endl;
     publisher->send({{"UUID", "viewer"}, {"bye", true}});
     waitFor([&] { return route.viewerCount() == 0; }, "browser slot was not released");
+    check(route.feedback().reporting == 0, "stale stats after browser cleanup");
 }
 
 struct Viewer {
     struct Receiver {
         std::atomic<int> packets{0};
+        std::atomic<size_t> packetBytes{0};
+        std::atomic<int> lastSignalPacket{0};
         std::shared_ptr<rtc::Track> track;
     };
     std::shared_ptr<Receiver> receiver = std::make_shared<Receiver>();
@@ -263,6 +275,10 @@ struct Viewer {
                 const auto *payload = reinterpret_cast<const unsigned char *>(rtp->getBody());
                 if (opus_decode_float(decoder.get(), payload, static_cast<int>(bytes.size() - rtp->getSize()),
                                       pcm, 480, 0) == 480) {
+                    state->packetBytes = bytes.size() - rtp->getSize();
+                    if (std::any_of(std::begin(pcm), std::end(pcm), [](float v) { return std::abs(v) > 0.0001f; })) {
+                        state->lastSignalPacket.store(state->packets.load() + 1);
+                    }
                     ++state->packets;
                 }
             });
@@ -289,6 +305,11 @@ struct Viewer {
 };
 
 void exercise(bool hardware) {
+#ifdef VDO_TEST_WASAPI
+    const bool hasSignal = false;
+#else
+    const bool hasSignal = versus::audio::loadTestInput();
+#endif
     Source first(hardware);
     Source second(hardware);
     Server server;
@@ -312,6 +333,29 @@ void exercise(bool hardware) {
     Viewer continuous(*two, "stable", Viewer::Request::RestartBeforeAnswer);
     waitFor([&] { return b.viewerCount() == 1; }, "connected viewer was not counted");
     std::cout << "PASS: decoded Opus on the second route" << std::endl;
+
+    const auto beforeMix = b.shareLink();
+    if (hasSignal) {
+        waitFor([&] { return continuous.receiver->lastSignalPacket > 0; }, "no input before mute");
+    }
+    b.setMix(router::audio::checkedMix(-6, 64, true, true));
+    waitFor([&] { return continuous.receiver->packetBytes == 80; }, "muting interrupted 64 kbps delivery");
+    const int mutedAt = continuous.receiver->packets;
+    waitFor([&] { return continuous.receiver->packets > mutedAt + 30; }, "silent packets stalled");
+    check(continuous.receiver->lastSignalPacket <= mutedAt + 10, "audio leaked through mute");
+    check(b.levels().peak == 0 && b.levels().rms == 0, "muted route showed output");
+    const int resumeAt = continuous.receiver->packets;
+    b.setMix(router::audio::checkedMix(0, 128, false, false));
+    waitFor([&] { return continuous.receiver->packetBytes == 160; }, "unmute did not restore the track");
+    if (hasSignal) {
+        waitFor([&] { return continuous.receiver->lastSignalPacket > resumeAt; }, "missing input after unmute");
+        std::cout << "PASS: decoded signal, silence during mute and signal after restore" << std::endl;
+    }
+    b.setMix({});
+    waitFor([&] { return continuous.receiver->packetBytes == 240; }, "live bitrate change was ignored");
+    check(b.viewerCount() == 1 && b.shareLink() == beforeMix && two->take("description").empty(),
+          "changing mix settings renegotiated the viewer");
+    std::cout << "PASS: mute and live 64/128/192 kbps changes kept the same viewer and URL" << std::endl;
 
     one->play("abandoned");
     one->offer("abandoned");

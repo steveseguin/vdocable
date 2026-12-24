@@ -8,6 +8,8 @@
 
 #include "router/app/audio_route_publisher.h"
 
+class QCheckBox;
+class QLabel;
 class QListWidget;
 class QLineEdit;
 class QPushButton;
@@ -28,9 +30,13 @@ class MainWindow : public QMainWindow {
     explicit MainWindow(QSettings *settings, QWidget *parent = nullptr,
                         SourceProvider sources = router::app::AudioRoutePublisher::listAudioSources);
     ~MainWindow() override;
+    QString diagnostics() const;
 
   protected:
     void closeEvent(QCloseEvent *event) override;
+#ifdef Q_OS_WIN
+    bool nativeEvent(const QByteArray &eventType, void *message, qintptr *result) override;
+#endif
 
   private:
     struct RouteEntry {
@@ -44,9 +50,14 @@ class MainWindow : public QMainWindow {
     void setupUi();
     void applyTheme();
     void refreshSources();
+    void filterSources();
+    int selectedSource() const;
     void addRouteFromSelection();
     void attachRoute(std::unique_ptr<RouteEntry> entry);
     void updateSelection();
+    void applyMix(RouteEntry &route);
+    void updateMasterMute();
+    void configureMuteShortcut();
     void startRoute(RouteEntry &route);
     void stopRoute(RouteEntry &route);
     void removeRoute(RouteEntry *route);
@@ -60,10 +71,18 @@ class MainWindow : public QMainWindow {
     QSettings *settings_;
     SourceProvider sourceProvider_;
     QListWidget *sourceList_ = nullptr;
+    QLineEdit *search_ = nullptr;
+    QLabel *sourceHint_ = nullptr;
+    QLabel *emptyRoutes_ = nullptr;
     QPushButton *refreshSourcesButton_ = nullptr;
     QPushButton *addRouteButton_ = nullptr;
     QPushButton *startAllButton_ = nullptr;
     QPushButton *stopAllButton_ = nullptr;
+    QPushButton *muteAllButton_ = nullptr;
+    QCheckBox *compact_ = nullptr;
+    QCheckBox *globalMute_ = nullptr;
+    QLabel *shortcutWarning_ = nullptr;
+    bool registeredMute_ = false;
     QLineEdit *serverInput_ = nullptr;
     QLineEdit *saltInput_ = nullptr;
     QSpinBox *viewerLimitSpin_ = nullptr;

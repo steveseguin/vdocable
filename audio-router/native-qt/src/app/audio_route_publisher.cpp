@@ -21,6 +21,11 @@
 namespace router::app {
 using namespace std::chrono_literals;
 
+static int64_t nowMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
 AudioRoutePublisher::~AudioRoutePublisher() {
     stop();
 }
@@ -127,6 +132,11 @@ struct AudioRoutePublisher::Session {
     versus::audio::WindowAudioCaptureCore capture;
     versus::audio::OpusEncoder encoder;
     versus::audio::AudioResamplerState resampler;
+    versus::audio::AudioEncoderConfig format;
+    router::audio::RouteMixer mixer;
+    bool muted = false;
+    bool resetEncoder = false;
+    std::atomic<bool> encoderFailed{false};
     int64_t frames = 0;
     std::map<std::string, std::shared_ptr<Peer>> peers;
     std::atomic<std::shared_ptr<const ClientList>> tracks;
@@ -151,7 +161,7 @@ struct AudioRoutePublisher::Session {
     }
 
     bool cancelled() const {
-        return stop.stop_requested() || WaitForSingleObject(process, 0) != WAIT_TIMEOUT;
+        return stop.stop_requested() || encoderFailed.load() || WaitForSingleObject(process, 0) != WAIT_TIMEOUT;
     }
 
     void updateTracks() {
@@ -184,9 +194,14 @@ struct AudioRoutePublisher::Session {
         if (removed) {
             updateTracks();
         }
-        owner.viewerCount_.store(static_cast<int>(std::count_if(peers.begin(), peers.end(), [](const auto &entry) {
-            return entry.second->answered && entry.second->client->hasActiveAudioTrack();
-        })));
+        webrtc::RouteFeedback feedback;
+        for (const auto &[_, peer] : peers) {
+            if (peer->answered && peer->client->hasActiveAudioTrack()) {
+                feedback.addViewer(peer->client->receiverReport());
+            }
+        }
+        std::lock_guard lock(owner.stateMutex_);
+        owner.feedback_ = feedback;
     }
 
     void remove(const std::string &uuid) {
@@ -429,33 +444,59 @@ struct AudioRoutePublisher::Session {
     }
 
     void audio(versus::audio::StreamChunk &&chunk) {
-        float peak = 0.0f;
-        double squares = 0.0;
-        for (float sample : chunk.samples) {
-            peak = std::max(peak, std::abs(sample));
-            squares += static_cast<double>(sample) * sample;
+        const auto mix = owner.mix_.load();
+        if (mix.muted != muted) {
+            // Drop both interpolation history and any partially encoded frame
+            // at the privacy boundary. Silence still travels on the same track.
+            resampler = {};
+            resetEncoder = true;
+            muted = mix.muted;
         }
-        const float rms = chunk.samples.empty() ? 0.0f : static_cast<float>(std::sqrt(squares / chunk.samples.size()));
-        owner.audioLevelRms_.store(std::clamp(owner.audioLevelRms_.load() * 0.75f + rms * 0.25f, 0.0f, 1.0f));
-        owner.audioPeak_.store(std::clamp(std::max(peak, owner.audioPeak_.load() * 0.90f), 0.0f, 1.0f));
+        auto samples = versus::audio::normalizeAudioForOpus(chunk, &resampler);
+        const auto level = mixer.process(samples, mix);
+        const int64_t now = nowMs();
+        if (level.inputActive) {
+            owner.lastInputMs_.store(now);
+        }
+        if (level.clipped) {
+            owner.lastClipMs_.store(now);
+        }
+        owner.audioLevelRms_.store(muted ? 0.0f : level.rms);
+        owner.audioPeak_.store(muted ? 0.0f : std::max(level.peak, owner.audioPeak_.load() * 0.95f));
+        owner.lastOutputMs_.store(now);
 
         const auto current = tracks.load();
         if (!current || std::none_of(current->begin(), current->end(),
                                      [](const auto &client) { return client->hasActiveAudioTrack(); })) {
+            resetEncoder = true;
             return;
         }
 
-        auto samples = versus::audio::normalizeAudioForOpus(chunk, &resampler);
+        if (resetEncoder) {
+            format.bitrate = mix.bitrateKbps;
+            if (!encoder.initialize(format)) {
+                encoderFailed.store(true);
+                return;
+            }
+            resetEncoder = false;
+        } else if (format.bitrate != mix.bitrateKbps) {
+            if (!encoder.setBitrate(mix.bitrateKbps)) {
+                encoderFailed.store(true);
+                return;
+            }
+            format.bitrate = mix.bitrateKbps;
+        }
         const auto pts = frames * 10000000LL / 48000;
         frames += static_cast<int64_t>(samples.size() / 2);
-        encoder.encode(samples, 48000, 2, pts);
+        if (!encoder.encode(samples, 48000, 2, pts)) {
+            encoderFailed.store(true);
+        }
     }
 
     std::string run(uint32_t processId) {
-        versus::audio::AudioEncoderConfig format;
         format.sampleRate = 48000;
         format.channels = 2;
-        format.bitrate = 192;
+        format.bitrate = owner.mix_.load().bitrateKbps;
         if (!encoder.initialize(format)) {
             return "Failed to initialize Opus encoder.";
         }
@@ -464,6 +505,9 @@ struct AudioRoutePublisher::Session {
             // that viewer or replaces the session while this packet is in flight.
             const auto current = tracks.load();
             for (const auto &client : *current) {
+                if (!muted && owner.mix_.load().muted) {
+                    break;
+                }
                 client->sendAudio(packet.data, packet.pts);
             }
         });
@@ -476,6 +520,9 @@ struct AudioRoutePublisher::Session {
         }
         owner.setState("Connecting to signaling...");
         publish();
+        if (encoderFailed.load()) {
+            return "Audio encoding failed. Check the source and restart this route.";
+        }
         if (cancelled()) {
             return "Audio source ended. Select the new source and use Replace Source.";
         }
@@ -515,7 +562,13 @@ bool AudioRoutePublisher::start(const SourceInfo &source, const StartOptions &op
         }
         audioLevelRms_.store(0.0f);
         audioPeak_.store(0.0f);
-        viewerCount_.store(0);
+        lastInputMs_.store(0);
+        lastOutputMs_.store(0);
+        lastClipMs_.store(0);
+        {
+            std::lock_guard lock(stateMutex_);
+            feedback_ = {};
+        }
         if (!stop.stop_requested()) {
             setState(error, {}, true);
         }
@@ -542,15 +595,29 @@ bool AudioRoutePublisher::isLive() const {
 }
 
 int AudioRoutePublisher::viewerCount() const {
-    return viewerCount_.load();
+    return feedback().viewers;
 }
 
-float AudioRoutePublisher::audioLevelRms() const {
-    return audioLevelRms_.load();
+webrtc::RouteFeedback AudioRoutePublisher::feedback() const {
+    std::lock_guard lock(stateMutex_);
+    return feedback_;
 }
 
-float AudioRoutePublisher::audioPeak() const {
-    return audioPeak_.load();
+void AudioRoutePublisher::setMix(audio::MixSettings mix) {
+    mix_.store(audio::checkedMix(mix.gainDb, mix.bitrateKbps, mix.mono, mix.muted));
+}
+
+audio::Levels AudioRoutePublisher::levels() const {
+    const auto now = nowMs();
+    const auto recent = [now](int64_t at, int ms) { return at != 0 && now - at < ms; };
+    audio::Levels levels;
+    levels.inputActive = recent(lastInputMs_.load(), 2500);
+    if (!mix_.load().muted && recent(lastOutputMs_.load(), 500)) {
+        levels.rms = audioLevelRms_.load();
+        levels.peak = audioPeak_.load();
+        levels.clipped = recent(lastClipMs_.load(), 1800);
+    }
+    return levels;
 }
 
 std::string AudioRoutePublisher::status() const {

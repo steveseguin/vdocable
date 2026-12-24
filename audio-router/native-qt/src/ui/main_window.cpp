@@ -4,6 +4,9 @@
 #include "router/util/router_text.h"
 
 #include <QCloseEvent>
+#include <QCheckBox>
+#include <QClipboard>
+#include <QGuiApplication>
 #include <QDateTime>
 #include <QGridLayout>
 #include <QGroupBox>
@@ -16,7 +19,9 @@
 #include <QPushButton>
 #include <QScreen>
 #include <QScrollArea>
+#include <QScrollBar>
 #include <QSettings>
+#include <QShortcut>
 #include <QSignalBlocker>
 #include <QSpinBox>
 #include <QTimer>
@@ -25,9 +30,13 @@
 
 #include <algorithm>
 #include <map>
+#ifdef Q_OS_WIN
+#include <windows.h>
+#endif
 
 namespace router::ui {
 namespace {
+constexpr int MuteShortcutId = 0x5644;
 
 QString sourcePrimaryLabel(const router::app::SourceInfo &source) {
     return QString::fromStdString(router::util::preferredDisplayName(source));
@@ -36,10 +45,11 @@ QString sourcePrimaryLabel(const router::app::SourceInfo &source) {
 QString sourceListText(const router::app::SourceInfo &source) {
     const QString primary = sourcePrimaryLabel(source);
     const QString executable = QString::fromStdString(router::util::trimCopy(source.executableName));
-    return QString("%1\n%2  PID %3")
+    return QString("%1\n%2  PID %3%4")
         .arg(primary)
         .arg(executable.isEmpty() ? QStringLiteral("Audio session") : executable)
-        .arg(source.processId);
+        .arg(source.processId)
+        .arg(source.active ? "  /  Active" : "");
 }
 
 }  // namespace
@@ -49,6 +59,8 @@ MainWindow::MainWindow(QSettings *settings, QWidget *parent, SourceProvider sour
     setupUi();
     applyTheme();
     loadSettings();
+    updateMasterMute();
+    configureMuteShortcut();
     refreshSources();
 
     routeTimer_ = new QTimer(this);
@@ -63,6 +75,11 @@ MainWindow::MainWindow(QSettings *settings, QWidget *parent, SourceProvider sour
 }
 
 MainWindow::~MainWindow() {
+#ifdef Q_OS_WIN
+    if (registeredMute_) {
+        UnregisterHotKey(reinterpret_cast<HWND>(winId()), MuteShortcutId);
+    }
+#endif
     saveSettings();
     for (auto &route : routes_) {
         if (route && route->publisher) {
@@ -70,6 +87,36 @@ MainWindow::~MainWindow() {
         }
     }
 }
+
+void MainWindow::configureMuteShortcut() {
+#ifdef Q_OS_WIN
+    shortcutWarning_->hide();
+    if (globalMute_->isChecked() == registeredMute_) {
+        return;
+    }
+    const auto handle = reinterpret_cast<HWND>(winId());
+    if (globalMute_->isChecked()) {
+        registeredMute_ = RegisterHotKey(handle, MuteShortcutId, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, 'M');
+        // Preserve the preference if another app has temporarily claimed it.
+        shortcutWarning_->setVisible(!registeredMute_);
+    } else {
+        UnregisterHotKey(handle, MuteShortcutId);
+        registeredMute_ = false;
+    }
+#endif
+}
+
+#ifdef Q_OS_WIN
+bool MainWindow::nativeEvent(const QByteArray &eventType, void *message, qintptr *result) {
+    const auto *msg = static_cast<const MSG *>(message);
+    if (msg->message == WM_HOTKEY && msg->wParam == MuteShortcutId && registeredMute_) {
+        muteAllButton_->setChecked(true);
+        *result = 0;
+        return true;
+    }
+    return QMainWindow::nativeEvent(eventType, message, result);
+}
+#endif
 
 void MainWindow::closeEvent(QCloseEvent *event) {
     saveSettings();
@@ -92,12 +139,18 @@ void MainWindow::setupUi() {
     sourceHeader->setObjectName("panelTitle");
     leftPanel->addWidget(sourceHeader);
 
-    auto *sourceHint = new QLabel(
-        "Play audio in an app, then select it here and click Add Route.",
-        central);
-    sourceHint->setWordWrap(true);
-    sourceHint->setObjectName("panelHint");
-    leftPanel->addWidget(sourceHint);
+    sourceHint_ = new QLabel(central);
+    sourceHint_->setWordWrap(true);
+    sourceHint_->setObjectName("panelHint");
+    leftPanel->addWidget(sourceHint_);
+    search_ = new QLineEdit(central);
+    search_->setObjectName("sourceSearch");
+    search_->setPlaceholderText("Find app or PID    Ctrl+F");
+    search_->setClearButtonEnabled(true);
+    leftPanel->addWidget(search_);
+    auto *find = new QShortcut(QKeySequence::Find, this);
+    connect(find, &QShortcut::activated, this, [this] { search_->setFocus(); search_->selectAll(); });
+    connect(search_, &QLineEdit::textChanged, this, &MainWindow::filterSources);
 
     sourceList_ = new QListWidget(central);
     sourceList_->setSelectionMode(QAbstractItemView::SingleSelection);
@@ -109,6 +162,7 @@ void MainWindow::setupUi() {
     refreshSourcesButton_ = new QPushButton("Refresh", central);
     refreshSourcesButton_->setProperty("secondary", true);
     addRouteButton_ = new QPushButton("Add Route", central);
+    addRouteButton_->setObjectName("addRoute");
     addRouteButton_->setEnabled(false);
     sourceButtonRow->addWidget(refreshSourcesButton_);
     sourceButtonRow->addWidget(addRouteButton_);
@@ -119,6 +173,7 @@ void MainWindow::setupUi() {
     serverInput_ = new QLineEdit("wss://wss.vdo.ninja", settingsBox);
     saltInput_ = new QLineEdit("vdo.ninja", settingsBox);
     viewerLimitSpin_ = new QSpinBox(settingsBox);
+    viewerLimitSpin_->setObjectName("maxViewers");
     viewerLimitSpin_->setRange(1, 64);
     viewerLimitSpin_->setValue(8);
     settingsLayout->addWidget(new QLabel("WebSocket", settingsBox), 0, 0);
@@ -127,6 +182,19 @@ void MainWindow::setupUi() {
     settingsLayout->addWidget(saltInput_, 1, 1);
     settingsLayout->addWidget(new QLabel("Max Viewers", settingsBox), 2, 0);
     settingsLayout->addWidget(viewerLimitSpin_, 2, 1);
+    globalMute_ = new QCheckBox("Use Ctrl+Shift+M in other apps", settingsBox);
+    globalMute_->setObjectName("globalMuteShortcut");
+    globalMute_->setToolTip("Reserve this shortcut in Windows while VDO Cable is running. It only mutes.");
+    settingsLayout->addWidget(globalMute_, 3, 0, 1, 2);
+    shortcutWarning_ = new QLabel("Shortcut busy. Mute works only here. Turn this option off and on to retry.", settingsBox);
+    shortcutWarning_->setObjectName("shortcutWarning");
+    shortcutWarning_->setWordWrap(true);
+    shortcutWarning_->hide();
+    settingsLayout->addWidget(shortcutWarning_, 4, 0, 1, 2);
+    connect(globalMute_, &QCheckBox::toggled, this, [this] {
+        configureMuteShortcut();
+        saveSettings();
+    });
     leftPanel->addWidget(settingsBox);
 
     rootLayout->addLayout(leftPanel, 0);
@@ -149,9 +217,47 @@ void MainWindow::setupUi() {
     startAllButton_ = new QPushButton("Start All", central);
     stopAllButton_ = new QPushButton("Stop All", central);
     stopAllButton_->setProperty("secondary", true);
+    muteAllButton_ = new QPushButton("Mute All", central);
+    muteAllButton_->setObjectName("muteAll");
+    muteAllButton_->setCheckable(true);
+    muteAllButton_->setProperty("secondary", true);
+    muteAllButton_->setToolTip("Ctrl+Shift+M silences every route. Restore the previous mix with this button.");
+    auto *muteShortcut = new QShortcut(QKeySequence("Ctrl+Shift+M"), this);
+    muteShortcut->setObjectName("muteShortcut");
+    muteShortcut->setAutoRepeat(false);
+    connect(muteShortcut, &QShortcut::activated, this, [this] { muteAllButton_->setChecked(true); });
+    connect(muteAllButton_, &QPushButton::toggled, this, [this] {
+        updateMasterMute();
+        saveSettings();
+    });
+    compact_ = new QCheckBox("Compact mixer", central);
+    compact_->setObjectName("compactMixer");
+    connect(compact_, &QCheckBox::toggled, this, [this](bool compact) {
+        for (auto &route : routes_) {
+            route->widget->setCompact(compact);
+        }
+        saveSettings();
+    });
     bulkRow->addWidget(startAllButton_);
     bulkRow->addWidget(stopAllButton_);
+    bulkRow->addWidget(muteAllButton_);
     bulkRow->addStretch();
+    auto *diagnosticsButton = new QPushButton("Copy Diagnostics", central);
+    diagnosticsButton->setProperty("secondary", true);
+    diagnosticsButton->setToolTip("Copy route health to the clipboard without app names, stream IDs, rooms, links or passwords.");
+    auto *resetText = new QTimer(diagnosticsButton);
+    resetText->setSingleShot(true);
+    connect(diagnosticsButton, &QPushButton::clicked, this, [this, diagnosticsButton, resetText] {
+        QGuiApplication::clipboard()->setText(diagnostics());
+        diagnosticsButton->setText("Copied");
+        resetText->start(2000);
+    });
+    connect(resetText, &QTimer::timeout, diagnosticsButton, [diagnosticsButton] {
+        diagnosticsButton->setText("Copy Diagnostics");
+    });
+    bulkRow->addWidget(diagnosticsButton);
+    bulkRow->addSpacing(6);
+    bulkRow->addWidget(compact_);
     rightPanel->addLayout(bulkRow);
 
     auto *scrollArea = new QScrollArea(central);
@@ -161,6 +267,11 @@ void MainWindow::setupUi() {
     routeLayout_ = new QVBoxLayout(routeContainer_);
     routeLayout_->setContentsMargins(0, 0, 0, 0);
     routeLayout_->setSpacing(12);
+    emptyRoutes_ = new QLabel("Select a source and click Add Route to set up your first stream.", routeContainer_);
+    emptyRoutes_->setObjectName("emptyRoutes");
+    emptyRoutes_->setWordWrap(true);
+    emptyRoutes_->setAlignment(Qt::AlignCenter);
+    routeLayout_->addWidget(emptyRoutes_);
     routeLayout_->addStretch();
     scrollArea->setWidget(routeContainer_);
     rightPanel->addWidget(scrollArea, 1);
@@ -224,7 +335,7 @@ void MainWindow::applyTheme() {
         QLabel#panelHint {
             color: #b8b09b;
         }
-        QListWidget, QLineEdit, QSpinBox, QGroupBox {
+        QListWidget, QLineEdit, QSpinBox, QComboBox, QGroupBox {
             background: #191d22;
             border: 1px solid #2b323a;
             border-radius: 8px;
@@ -234,7 +345,7 @@ void MainWindow::applyTheme() {
             background: #2a1b1a;
             color: #ffe7e4;
         }
-        QLineEdit, QSpinBox {
+        QLineEdit, QSpinBox, QComboBox {
             padding: 4px 7px;
         }
         QLineEdit:focus, QSpinBox:focus {
@@ -272,6 +383,45 @@ void MainWindow::applyTheme() {
             background: #414f5e;
             color: #ffffff;
         }
+        QPushButton#routeMute:checked, QPushButton#muteAll:checked {
+            background: #993c3a;
+            color: #fff2ed;
+        }
+        QPushButton#mono:checked {
+            background: #216753;
+            color: #defcf2;
+        }
+        QWidget#routeSettings, QSlider, QCheckBox {
+            background: transparent;
+        }
+        QCheckBox::indicator {
+            width: 13px;
+            height: 13px;
+            border: 1px solid #7d8995;
+            border-radius: 4px;
+            background: #111418;
+        }
+        QCheckBox::indicator:checked {
+            background: #d97a2b;
+            border: 2px solid #ffdfa9;
+            width: 11px;
+            height: 11px;
+        }
+        QSlider::groove:horizontal {
+            background: #404a55;
+            border-radius: 3px;
+            height: 6px;
+        }
+        QSlider::sub-page:horizontal {
+            background: #d97a2b;
+            border-radius: 3px;
+        }
+        QSlider::handle:horizontal {
+            background: #ffebca;
+            margin: -6px 0;
+            width: 12px;
+            border-radius: 4px;
+        }
         QGroupBox {
             margin-top: 8px;
             padding: 14px;
@@ -305,6 +455,14 @@ void MainWindow::applyTheme() {
             background: #512729;
             color: #ffd3d0;
         }
+        QLabel#feedback { color: #9dc4d4; }
+        QLabel#feedback[warning="true"], QLabel#shortcutWarning { color: #ffbb73; }
+        QLabel#emptyRoutes {
+            color: #b8c1ca;
+            padding: 36px;
+            border: 1px dashed #404a55;
+            border-radius: 12px;
+        }
         QProgressBar {
             border: 1px solid #303841;
             border-radius: 8px;
@@ -316,12 +474,17 @@ void MainWindow::applyTheme() {
             background: #226b57;
             border-radius: 7px;
         }
+        QProgressBar[level="high"]::chunk { background: #8c5619; }
+        QProgressBar[level="clip"], QProgressBar[level="clip"]::chunk { background: #9e3935; }
+        QProgressBar[level="muted"] { background: #4d272a; color: #ffdad5; }
     )");
 }
 
 void MainWindow::refreshSources() {
-    const int selectedRow = sourceList_->currentRow();
+    const int selectedRow = selectedSource();
     const auto selected = selectedRow >= 0 ? sources_.at(selectedRow) : router::app::SourceInfo{};
+    const auto scroll = sourceList_->verticalScrollBar()->value();
+    const QSignalBlocker blocker(sourceList_);
     sources_ = sourceProvider_();
     sourceList_->clear();
     for (const auto &source : sources_) {
@@ -331,7 +494,8 @@ void MainWindow::refreshSources() {
             sourceList_->setCurrentItem(item);
         }
     }
-    updateSelection();
+    filterSources();
+    sourceList_->verticalScrollBar()->setValue(scroll);
 
     std::map<uint32_t, router::app::SourceInfo> sourceMap;
     for (const auto &source : sources_) {
@@ -351,9 +515,33 @@ void MainWindow::refreshSources() {
     updateRouteConflictIndicators();
 }
 
-void MainWindow::updateSelection() {
+void MainWindow::filterSources() {
+    const auto query = search_->text().trimmed();
+    const QSignalBlocker blocker(sourceList_);
+    int matches = 0;
+    for (int i = 0; i < sourceList_->count(); ++i) {
+        auto *item = sourceList_->item(i);
+        const bool visible = item->text().contains(query, Qt::CaseInsensitive);
+        item->setHidden(!visible);
+        matches += visible;
+    }
+    if (selectedSource() < 0) {
+        sourceList_->setCurrentRow(-1);
+    }
+    sourceHint_->setText(sources_.empty() ? "Play audio in an app to make it appear here."
+        : !matches ? "No matches. Try another app name or PID."
+        : "Select an application to add or replace a source.");
+    updateSelection();
+}
+
+int MainWindow::selectedSource() const {
     const int row = sourceList_->currentRow();
-    const bool available = row >= 0 && row < static_cast<int>(sources_.size());
+    return row >= 0 && row < static_cast<int>(sources_.size()) && !sourceList_->item(row)->isHidden() ? row : -1;
+}
+
+void MainWindow::updateSelection() {
+    const int row = selectedSource();
+    const bool available = row >= 0;
     addRouteButton_->setEnabled(available);
     for (auto &route : routes_) {
         route->widget->setReplacementAvailable(available && !route->publisher->isRunning() &&
@@ -362,10 +550,11 @@ void MainWindow::updateSelection() {
 }
 
 void MainWindow::addRouteFromSelection() {
-    const int row = sourceList_->currentRow();
-    if (row < 0 || row >= static_cast<int>(sources_.size())) {
+    const int row = selectedSource();
+    if (row < 0) {
         return;
     }
+    compact_->setChecked(false);
 
     auto entry = std::make_unique<RouteEntry>();
     entry->source = sources_[static_cast<size_t>(row)];
@@ -389,8 +578,8 @@ void MainWindow::attachRoute(std::unique_ptr<RouteEntry> entry) {
         stopRoute(*entryPtr);
     });
     connect(entry->widget, &RouteWidget::replaceSourceRequested, this, [this, entryPtr]() {
-        const int row = sourceList_->currentRow();
-        if (entryPtr->publisher->isRunning() || row < 0 || row >= static_cast<int>(sources_.size())) {
+        const int row = selectedSource();
+        if (entryPtr->publisher->isRunning() || row < 0) {
             return;
         }
         stopRoute(*entryPtr);
@@ -406,9 +595,65 @@ void MainWindow::attachRoute(std::unique_ptr<RouteEntry> entry) {
         updateRouteConflictIndicators();
         saveSettings();
     });
+    connect(entry->widget, &RouteWidget::mixChanged, this, [this, entryPtr] {
+        applyMix(*entryPtr);
+        saveSettings();
+    });
 
+    emptyRoutes_->hide();
+    entry->widget->setCompact(compact_->isChecked());
+    applyMix(*entry);
     routeLayout_->insertWidget(routeLayout_->count() - 1, entry->widget);
     routes_.push_back(std::move(entry));
+}
+
+void MainWindow::applyMix(RouteEntry &route) {
+    const bool masterMuted = muteAllButton_->isChecked();
+    auto mix = route.widget->mix();
+    mix.muted |= masterMuted;
+    route.publisher->setMix(mix);
+    route.widget->setMasterMuted(masterMuted);
+    route.widget->setMeter(route.publisher->levels());
+}
+
+void MainWindow::updateMasterMute() {
+    muteAllButton_->setText(muteAllButton_->isChecked() ? "Restore Mix" : "Mute All");
+    setWindowTitle(muteAllButton_->isChecked() ? "VDO Cable - All routes muted" : "VDO Cable");
+    for (auto &route : routes_) {
+        applyMix(*route);
+    }
+}
+
+QString MainWindow::diagnostics() const {
+    // Construct an allowlist. Even a server alert can contain a private ID.
+    QStringList lines;
+    lines << QString("VDO Cable %1  /  Qt %2").arg(QCoreApplication::applicationVersion(), qVersion())
+          << QString("Routes %1  /  Master mute %2").arg(routes_.size())
+                .arg(muteAllButton_->isChecked() ? "on" : "off");
+    int index = 0;
+    for (const auto &route : routes_) {
+        const auto &publisher = *route->publisher;
+        const auto mix = route->widget->mix();
+        const auto stats = publisher.feedback();
+        const auto levels = publisher.levels();
+        const auto state = publisher.isLive() ? "live" : publisher.isRunning() ? "connecting"
+            : publisher.lastError().empty() ? "stopped" : "error";
+        lines << QString("Route %1  /  %2  /  %3 dB  /  %4  /  %5  /  %6 kbps per viewer")
+                    .arg(++index).arg(state).arg(mix.gainDb).arg(mix.mono ? "mono" : "stereo")
+                    .arg(mix.muted || muteAllButton_->isChecked() ? "muted" : "unmuted")
+                    .arg(mix.bitrateKbps);
+        if (publisher.isRunning()) {
+            lines << QString("  Input %1  /  Clipping %2  /  %3 viewers  /  %4 reporting")
+                        .arg(levels.inputActive ? "active" : "quiet").arg(levels.clipped ? "yes" : "no")
+                        .arg(stats.viewers).arg(stats.reporting);
+            if (stats.reporting) {
+                lines << QString("  Highest loss %1%  /  Highest RTT %2")
+                            .arg(stats.maxLossPercent, 0, 'f', 1)
+                            .arg(stats.maxRttMs < 0 ? "unavailable" : QString("%1 ms").arg(stats.maxRttMs));
+            }
+        }
+    }
+    return lines.join('\n');
 }
 
 void MainWindow::startRoute(RouteEntry &route) {
@@ -489,6 +734,7 @@ void MainWindow::removeRoute(RouteEntry *route) {
     routeLayout_->removeWidget((*it)->widget);
     (*it)->widget->deleteLater();
     routes_.erase(it);
+    emptyRoutes_->setVisible(routes_.empty());
     updateRouteConflictIndicators();
     saveSettings();
 }
@@ -501,13 +747,15 @@ void MainWindow::updateRoutes() {
         route->widget->setLive(route->publisher->isRunning());
         const QString errorText = QString::fromStdString(route->publisher->lastError());
         auto status = QString::fromStdString(route->publisher->status());
+        const auto feedback = route->publisher->feedback();
         if (status == "Live") {
-            const int count = route->publisher->viewerCount();
+            const int count = feedback.viewers;
             status = count == 1 ? "Live - 1 viewer" : QString("Live - %1 viewers").arg(count);
         }
         route->widget->setStatusText(status, !errorText.isEmpty() && !route->publisher->isLive());
         route->widget->setViewUrl(QString::fromStdString(route->publisher->shareLink()));
-        route->widget->setMeter(route->publisher->audioLevelRms(), route->publisher->audioPeak());
+        route->widget->setMeter(route->publisher->levels());
+        route->widget->setFeedback(feedback);
         if (!errorText.isEmpty() && errorText != route->lastObservedError &&
             router::util::isStreamIdInUseAlert(errorText.toStdString())) {
             route->lastObservedError = errorText;
@@ -530,6 +778,12 @@ void MainWindow::loadSettings() {
     const QSignalBlocker serverBlocker(serverInput_);
     const QSignalBlocker saltBlocker(saltInput_);
     const QSignalBlocker viewerLimitBlocker(viewerLimitSpin_);
+    const QSignalBlocker muteBlocker(muteAllButton_);
+    const QSignalBlocker compactBlocker(compact_);
+    const QSignalBlocker shortcutBlocker(globalMute_);
+    muteAllButton_->setChecked(settings.value("masterMuted", false).toBool());
+    compact_->setChecked(settings.value("compactMixer", false).toBool());
+    globalMute_->setChecked(settings.value("globalMuteShortcut", false).toBool());
     serverInput_->setText(settings.value("server", "wss://wss.vdo.ninja").toString());
     saltInput_->setText(settings.value("salt", "vdo.ninja").toString());
     viewerLimitSpin_->setValue(settings.value("maxViewers", 8).toInt());
@@ -551,6 +805,10 @@ void MainWindow::loadSettings() {
         entry->widget->setRoom(settings.value("room").toString());
         entry->widget->setPassword(settings.value("password").toString());
         entry->widget->setLabelText(settings.value("label", sourcePrimaryLabel(entry->source)).toString());
+        entry->widget->setMix(audio::checkedMix(settings.value("gainDb", 0).toInt(),
+                                               settings.value("bitrateKbps", audio::DefaultBitrateKbps).toInt(),
+                                               settings.value("mono", false).toBool(),
+                                               settings.value("muted", false).toBool()));
 
         attachRoute(std::move(entry));
     }
@@ -566,6 +824,9 @@ void MainWindow::saveSettings() const {
     settings.setValue("server", serverInput_->text().trimmed());
     settings.setValue("salt", saltInput_->text().trimmed());
     settings.setValue("maxViewers", viewerLimitSpin_->value());
+    settings.setValue("masterMuted", muteAllButton_->isChecked());
+    settings.setValue("compactMixer", compact_->isChecked());
+    settings.setValue("globalMuteShortcut", globalMute_->isChecked());
 
     settings.beginWriteArray("routes");
     for (int i = 0; i < static_cast<int>(routes_.size()); ++i) {
@@ -578,6 +839,11 @@ void MainWindow::saveSettings() const {
         settings.setValue("room", route->widget->room().trimmed());
         settings.setValue("password", route->widget->password());
         settings.setValue("label", route->widget->label().trimmed());
+        const auto mix = route->widget->mix();
+        settings.setValue("gainDb", mix.gainDb);
+        settings.setValue("bitrateKbps", static_cast<int>(mix.bitrateKbps));
+        settings.setValue("mono", mix.mono);
+        settings.setValue("muted", mix.muted);
     }
     settings.endArray();
 }
