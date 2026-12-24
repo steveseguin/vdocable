@@ -6,16 +6,30 @@ $publish = Join-Path $qa 'release-and-publish.ps1'
 
 function Invoke-TestGitHub {
     $operation = $args[1]
+    if ($operation -eq 'create' -and $args -notcontains 'fixture-commit') { throw 'Missing build commit' }
     $fixture.calls += $operation
     $global:LASTEXITCODE = [int]($operation -eq $fixture.failure -or
         ($operation -eq 'view' -and $fixture.failure -eq 'create'))
 }
 Set-Alias -Name gh -Value Invoke-TestGitHub -Scope Script
 
+function Invoke-TestGit {
+    $global:LASTEXITCODE = 0
+    if ($args[0] -eq 'rev-parse') { return 'fixture-commit' }
+    if ($args[0] -ne 'ls-remote') { throw 'Unexpected Git command' }
+    if ($fixture.failure -eq 'tag') { return "other-commit refs/tags/v1.0.1" }
+    if ($fixture.failure -ne 'create') {
+        "tag-object refs/tags/v1.0.1"
+        "fixture-commit refs/tags/v1.0.1^{}"
+    }
+}
+Set-Alias -Name git -Value Invoke-TestGit -Scope Script
+
 Push-Location
 try {
     New-Item -ItemType Directory -Path $qa -Force | Out-Null
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot '..\qa\release-and-publish.ps1') -Destination $publish
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot '..\qa\check-release-target.ps1') -Destination $qa
     @'
 param($Version, $BuildDir, $Configuration, [switch]$FailOnSigningError)
 if (!$FailOnSigningError -or $Version -eq '1.0.0') { exit 1 }
@@ -28,6 +42,8 @@ foreach ($format in 'setup.exe','portable.exe','win64.zip') {
 '@ | Set-Content -LiteralPath (Join-Path $qa 'build-release.ps1')
 
     foreach ($case in @(
+        @{ failure = 'version'; calls = '';                error = 'Release version' },
+        @{ failure = 'tag';    calls = '';                 error = 'Existing tag' },
         @{ failure = 'build';  calls = '';                 error = 'build-release.ps1 failed' },
         @{ failure = 'create'; calls = 'view,create';      error = 'Failed to create' },
         @{ failure = 'upload'; calls = 'view,upload';      error = 'Failed to upload' },
@@ -36,6 +52,8 @@ foreach ($format in 'setup.exe','portable.exe','win64.zip') {
     )) {
         $fixture = @{ calls = @(); failure = $case.failure }
         $version = if ($case.failure -eq 'build') { '1.0.0' } else { '1.0.1' }
+        $projectVersion = if ($case.failure -eq 'version') { '9.0.0' } else { $version }
+        Set-Content -LiteralPath "$qa\..\CMakeLists.txt" -Value "project(vdocable VERSION $projectVersion LANGUAGES CXX RC)"
         $message = ''
         try {
             & $publish -Version $version -SkipFastGate -Repo 'test/fixture'

@@ -18,6 +18,7 @@ function Write-Step([string]$Name) {
 $nativeQtRoot = Resolve-Path (Join-Path $PSScriptRoot "..")
 $repoRoot = Resolve-Path (Join-Path $nativeQtRoot "..\..")
 Set-Location $repoRoot
+$commit = & (Join-Path $PSScriptRoot "check-release-target.ps1") -Version $Version -Remote "https://github.com/$Repo.git"
 
 if (-not $SkipFastGate) {
     Write-Step "Fast Gate"
@@ -84,7 +85,7 @@ if ($releaseExists) {
     gh release edit $tag --repo $Repo --title $title --notes-file $notesPath --latest
     if ($LASTEXITCODE -ne 0) { throw "Failed to update release $tag." }
 } else {
-    gh release create $tag $versionedSetup $versionedPortable $versionedZip $stableSetup $stablePortable $stableZip --repo $Repo --target main --title $title --notes-file $notesPath --latest
+    gh release create $tag $versionedSetup $versionedPortable $versionedZip $stableSetup $stablePortable $stableZip --repo $Repo --target $commit --title $title --notes-file $notesPath --latest
     if ($LASTEXITCODE -ne 0) { throw "Failed to create release $tag." }
 }
 

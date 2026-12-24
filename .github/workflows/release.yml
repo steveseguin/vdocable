@@ -26,6 +26,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: steveseguin/game-capture
+          ref: 5373b3d78115fa1e01614fb7d0e02b6ff2434d4b
           path: game-capture
 
       - name: Setup CMake
@@ -58,7 +59,8 @@ jobs:
           } else {
             $version = $env:GITHUB_REF_NAME.Substring(1)
           }
-          if ($version -notmatch '\A[0-9][0-9A-Za-z._+-]*\z') { throw 'Invalid release version' }
+          $commit = .\audio-router\native-qt\qa\check-release-target.ps1 -Version $version
+          if ($commit -ne $env:GITHUB_SHA) { throw 'Checked out a different commit than the release request.' }
           "value=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
 
       - name: Run native fast gate
@@ -107,7 +109,7 @@ jobs:
           overwrite_files: false
           fail_on_unmatched_files: true
           tag_name: v${{ steps.version.outputs.value }}
-          target_commitish: main
+          target_commitish: ${{ github.sha }}
           name: VDO Cable v${{ steps.version.outputs.value }}
           files: |
             audio-router/native-qt/dist/vdocable-${{ steps.version.outputs.value }}-setup.exe

@@ -45,30 +45,42 @@ VIAddVersionKey "LegalCopyright" "Copyright (c) 2026"
 
 !insertmacro MUI_LANGUAGE "English"
 
-Function EnsureVDOCableClosed
-    nsExec::ExecToLog 'taskkill /F /T /IM vdocable.exe'
-FunctionEnd
-
-Function un.EnsureVDOCableClosed
-    nsExec::ExecToLog 'taskkill /F /T /IM vdocable.exe'
-FunctionEnd
-
-Function RemoveExistingInstall
-    IfFileExists "$INSTDIR\uninstall.exe" 0 done
-    DetailPrint "Existing install detected; running previous uninstaller..."
-    ExecWait '"$INSTDIR\uninstall.exe" /S _?=$INSTDIR'
-done:
-FunctionEnd
+!macro RemoveInstalledApp
+    ; A portable copy may be live. Never kill unrelated processes by name.
+    IfFileExists "$INSTDIR\vdocable.exe" 0 done
+    ClearErrors
+    Delete "$INSTDIR\vdocable.exe"
+    IfErrors 0 done
+    MessageBox MB_ICONSTOP|MB_OK "Close VDO Cable and try again. The installed application is in use." /SD IDOK
+    SetErrorLevel 1
+    Abort
+    done:
+!macroend
 
 Section "Install"
-    Call EnsureVDOCableClosed
-    Call RemoveExistingInstall
-    Call EnsureVDOCableClosed
-    Sleep 600
-
+    SetShellVarContext all
+    ; Never overwrite a different program's uninstaller or shared DLLs.
+    ReadRegStr $0 HKLM "Software\VDOCable" "InstallDir"
+    StrCmp $0 "$INSTDIR" ready
+    FindFirst $0 $1 "$INSTDIR\*"
+    checkEntry:
+        StrCmp $1 "" empty
+        StrCmp $1 "." nextEntry
+        StrCmp $1 ".." nextEntry
+        FindClose $0
+        MessageBox MB_ICONSTOP|MB_OK "Choose an empty folder or the existing VDO Cable installation." /SD IDOK
+        SetErrorLevel 1
+        Abort
+    nextEntry:
+        FindNext $0 $1
+        Goto checkEntry
+    empty:
+        FindClose $0
+    ready:
+    ; Upgrade in place. Legacy uninstallers deleted every file in the
+    ; destination, including files the user added after installation.
+    !insertmacro RemoveInstalledApp
     SetOutPath "$INSTDIR"
-
-    Delete /REBOOTOK "$INSTDIR\vdocable.exe"
 
     ClearErrors
     File /r "${BUILD_BIN_DIR}\*.*"
@@ -84,7 +96,7 @@ Section "Install"
 
     WriteRegStr HKLM "Software\VDOCable" "InstallDir" "$INSTDIR"
     WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\VDOCable" "DisplayName" "VDO Cable"
-    WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\VDOCable" "UninstallString" "$INSTDIR\uninstall.exe"
+    WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\VDOCable" "UninstallString" '"$INSTDIR\uninstall.exe"'
     WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\VDOCable" "DisplayVersion" "${VERSION}"
     WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\VDOCable" "DisplayIcon" "$INSTDIR\vdocable.exe"
     WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\VDOCable" "Publisher" "VDO.Ninja"
@@ -95,7 +107,8 @@ Section "Install"
 SectionEnd
 
 Section "Uninstall"
-    Call un.EnsureVDOCableClosed
+    SetShellVarContext all
+    !insertmacro RemoveInstalledApp
 
     !include "${UNINSTALL_FILES}"
     Delete "$INSTDIR\uninstall.exe"

@@ -7,7 +7,7 @@ Windows standalone app for routing multiple application audio sources to separat
 - Audio-only v1
 - One selected Windows process per route
 - One websocket signaling connection per route
-- One WebRTC publisher with one audio track per route
+- One WebRTC audio track per connected viewer
 - Multiple routes can run at the same time
 
 This is not a virtual audio driver. It uses WASAPI process loopback to target the "publish app audio as separate VDO.Ninja feeds" workflow directly.
@@ -23,11 +23,25 @@ Prerequisites:
 
 ```powershell
 cmake -S . -B build-local -G "Visual Studio 17 2022" -A x64 -DVDO_CABLE_BUILD_TESTS=ON
-cmake --build build-local --config Release --target vdocable vdocable_logic_test vdocable_ui_test
+cmake --build build-local --config Release --target vdocable vdocable_logic_test vdocable_ui_test vdocable_stream_test
 ctest --test-dir build-local -C Release --output-on-failure
 ```
 
 ## QA and packaging
+
+CTest runs a local signaling server and two routes with simulated 44.1 kHz mono input. Real WebRTC receivers decode the Opus packets. The tests exercise viewer limits, disconnects, collisions and recovery without contacting a public signaling or STUN server.
+
+On a Windows PC with a working audio output, run the same checks with WASAPI process loopback. This test starts two silent child processes and verifies that closing a source ends its route.
+
+```powershell
+cmake --build build-local --config Release --target vdocable_wasapi_test
+. .\qa\smoke-launch.ps1
+$test = (Resolve-Path .\build-local\bin\Release\vdocable_wasapi_test.exe).Path
+$env:PATH = Get-SmokeLaunchPath $test
+& $test
+```
+
+To verify the unsigned downloads, run the packaging checks below.
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\qa\run-fast-gate.ps1 -BuildDir build-local -Configuration Release
@@ -41,7 +55,9 @@ The fast gate now verifies two launch paths:
 
 The packaged launch checks for missing CRT and Qt support DLLs. Smoke launches leave the user's saved routes untouched. With 7-Zip and NSIS installed, the gate also extracts all three downloads and compares each staged file and stable alias byte for byte.
 
-The local packaging example uses the CMake project version and creates unsigned downloads for testing. See the [release playbook](../../docs/RELEASES.md) for signed publication.
+The local packaging example uses the CMake project version and creates unsigned downloads for testing. The hosted CI job also installs, upgrades and removes the unsigned build on a disposable Windows runner.
+
+CI and release workflows use the same pinned Game Capture commit. Update their references together. Both the release workflow and the local publishing script require the CMake version and check that any existing remote tag points to the commit being built. See the [release playbook](../../docs/RELEASES.md) for signed publication.
 
 Release outputs land in `dist/` with these stable aliases:
 
